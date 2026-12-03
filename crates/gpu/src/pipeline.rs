@@ -54,6 +54,9 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+#[cfg(windows)]
+type MeshFallback = (Arc<Shader>, Arc<Shader>, ephemeral_shader::emit::MeshAsCompute);
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -78,6 +81,8 @@ pub(crate) struct Shader {
     pub(crate) bvh_input: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    mesh_fallback: OnceLock<Option<MeshFallback>>,
     /// A pixel shader translated for draws under the console's sample mask
     /// ([`Shader::masked`]).
     #[cfg(windows)]
@@ -143,6 +148,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 peds: stage == "pixel" && bytes.windows(14).any(|w| w == b"PS_DeferredPed"),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                mesh_fallback: OnceLock::new(),
                 #[cfg(windows)]
                 masked: false,
                 #[cfg(windows)]
@@ -231,6 +238,7 @@ impl Shader {
                     peds: self.peds,
                     bvh_input: self.bvh_input,
                     translated: OnceLock::new(),
+                    mesh_fallback: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
                 })
@@ -250,12 +258,17 @@ impl Shader {
             peds: false,
             bvh_input: false,
             translated: OnceLock::from(Some(translated)),
+            mesh_fallback: OnceLock::new(),
             masked: false,
             masked_twin: OnceLock::new(),
         })
     }
 
-    fn mesh_fallback(&self) -> Option<(Arc<Shader>, Arc<Shader>, ephemeral_shader::emit::MeshAsCompute)> {
+    fn mesh_fallback(&self) -> Option<&MeshFallback> {
+        self.mesh_fallback.get_or_init(|| self.translate_mesh_fallback()).as_ref()
+    }
+
+    fn translate_mesh_fallback(&self) -> Option<MeshFallback> {
         use ephemeral_shader::emit::{self, SLOT_MESH_INDICES, SLOT_MESH_VERTICES};
         let native = self.translated()?;
         let (compute, layout) = emit::translate_mesh_as_compute(&self.container)

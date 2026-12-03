@@ -576,8 +576,8 @@ impl HostPipeline {
             && !host()?.mesh_shaders()
         {
             let (compute, vertex, layout) = mesh.mesh_fallback()?;
-            let compute = Self::new(&[compute], None)?;
-            let mut shaders = vec![vertex];
+            let compute = Self::new(std::slice::from_ref(compute), None)?;
+            let mut shaders = vec![vertex.clone()];
             shaders.extend(find("pixel").cloned());
             let graphics = g.cloned().map(|mut state| {
                 state.inputs.clear();
@@ -587,7 +587,7 @@ impl HostPipeline {
             });
             let mut pipeline = Self::new(&shaders, graphics.as_ref())?;
             pipeline.mesh = true;
-            pipeline.mesh_compute = Some((Box::new(compute), layout));
+            pipeline.mesh_compute = Some((Box::new(compute), *layout));
             tracing::info!(shader = %mesh.hash, "mesh pipeline compiled as compute and draw");
             return Some(pipeline);
         }

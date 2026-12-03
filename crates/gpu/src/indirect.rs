@@ -398,6 +398,9 @@ pub(crate) fn mesh_arguments(
     vertices: u32,
 ) -> Option<ID3D12Resource> {
     static CONVERTER: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    if records.div_ceil(64) > 65_535 || records > u32::MAX / 32 {
+        return None;
+    }
     let host = host()?;
     let p = CONVERTER.get_or_init(|| make_from(&host.device, MESH_ARGUMENTS)
         .inspect_err(|error| tracing::warn!(%error, "mesh indirect converter failed"))
@@ -413,19 +416,34 @@ pub(crate) fn mesh_arguments(
     // state by promotion from COMMON and is transitioned before execution.
     unsafe {
         l.ResourceBarrier(&[transition(bounded, IA, SRV)]);
-        l.SetComputeRootSignature(&p.root);
-        l.SetPipelineState(&p.pso);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, bounded.GetGPUVirtualAddress());
-        l.SetComputeRootShaderResourceView(2, count.map_or(bounded, |(buffer, _)| buffer).GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
-        l.Dispatch(records.div_ceil(64), 1, 1);
+        record_mesh_arguments(p, l, bounded, count.map_or(bounded, |(buffer, _)| buffer), &output, constants);
         l.ResourceBarrier(&[
             transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, IA),
             transition(bounded, SRV, IA),
         ]);
     }
     Some(output)
+}
+
+/// Records the converter with shader-readable inputs and a writable UAV.
+unsafe fn record_mesh_arguments(
+    p: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    bounded: &ID3D12Resource,
+    count_buffer: &ID3D12Resource,
+    output: &ID3D12Resource,
+    constants: [u32; 6],
+) {
+    // SAFETY: the caller supplies a recording list and live buffers.
+    unsafe {
+        l.SetComputeRootSignature(&p.root);
+        l.SetPipelineState(&p.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, bounded.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(2, count_buffer.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+        l.Dispatch(constants[1].div_ceil(64), 1, 1);
+    }
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -869,6 +887,32 @@ void main() {
                 self.list.Reset(&self.allocator, None).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn mesh_converter_honors_count_and_scratch_limit() {
+        let mut h = WarpHarness::on(false).expect("D3D12 hardware adapter");
+        let converter = make_from(&h.device, MESH_ARGUMENTS).unwrap();
+        let (args, arg_data, _) = h.shared_buffer(36);
+        let (count, count_data, _) = h.shared_buffer(8);
+        let (result, result_data, _) = h.shared_buffer(96);
+        // SAFETY: CPU-mapped buffers sized for three input and output records.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                [9_u32, 1, 1, 2, 1, 1, 5, 1, 1].as_ptr(), arg_data.cast(), 9,
+            );
+            count_data.cast::<u32>().add(1).write(2);
+            record_mesh_arguments(&converter, &h.list, &args, &count, &result, [12, 3, 4, 96, 1, 4]);
+        }
+        h.submit_and_wait();
+        // SAFETY: the fence completed and the mapped result is 96 bytes long.
+        let result = unsafe { std::slice::from_raw_parts(result_data.cast::<u32>(), 24) };
+        assert_eq!(&result[0..3], &[4, 1, 1]);
+        assert_eq!(&result[4..8], &[384, 1, 0, 0]);
+        assert_eq!(&result[8..11], &[2, 1, 1]);
+        assert_eq!(&result[12..16], &[192, 1, 0, 0]);
+        assert_eq!(&result[16..19], &[0, 1, 1]);
+        assert_eq!(&result[20..24], &[0, 1, 0, 0]);
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {

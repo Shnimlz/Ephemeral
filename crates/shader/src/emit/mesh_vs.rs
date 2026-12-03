@@ -2,10 +2,9 @@
 //! ([`super::translate_mesh_as_compute`]) on hosts without mesh shaders.
 //! The compute shader leaves each group's vertices in the root UAV
 //! `SLOT_MESH_VERTICES` (`vertex_dwords` dwords a vertex, dword `row * 4 +
-//! column` of the vertex signature) and their triangles as indices; an
-//! indexed draw over those indices runs this shader, which reads vertex
-//! `SV_VertexID` from the same buffer (bound as the root SRV
-//! `t<SLOT_MESH_VERTICES>` in `ROOT_CBV_SPACE`) and outputs it with the
+//! column` of the vertex signature) and their triangles as indices. The
+//! draw uses `SV_VertexID` to read an index and then a vertex from the
+//! two root UAVs, and outputs it with the
 //! mesh program's vertex signature, register for register, so it links with
 //! the title's pixel shader.
 

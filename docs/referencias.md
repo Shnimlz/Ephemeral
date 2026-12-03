@@ -24,3 +24,9 @@ En la repetición con entrada de prueba, el título mostró las pantallas de nav
 GTA-67, revisión `37d07b8`, usa la mitad de los procesadores lógicos para compilar pipelines (entre 2 y 8) en `crates/victory-gpu/src/pipeline/make.rs`. Ephemeral adopta ese límite y conserva la reserva de pila de sus hilos. La revisión también incorpora un límite configurable de listas inactivas en `crates/victory-gpu/src/list.rs`. En Ephemeral se prueba con `EPHEMERAL_IDLE_LISTS=32`. El valor predeterminado sigue siendo 512.
 
 La ruta RDNA1 de GTA-67 en `37d07b8` combina `mesh_as_compute` en el traductor, un vértice generado y el consumo del resultado en `crates/victory-gpu/src/draw.rs`. La revisión local de victory-low-end `738b5f9` mantiene el rechazo de mesh si el adaptador carece de soporte. Activar la prioridad de pipelines de la escena actual mejora el orden de la cola, pero no añade soporte de mesh.
+
+## Mesh por compute en RDNA1
+
+Se adaptó la ruta de GTA-67 `37d07b8` para adaptadores sin mesh nativo. La referencia implementa la bajada en `crates/victory-shader/src/emit/lower.rs` y `mesh_vs.rs`; los pipelines y la ejecución están en `crates/victory-gpu/src/pipeline/host.rs`, `draw.rs` e `indirect.rs`. Ephemeral conserva los dos UAV de vértices e índices y asigna sus buffers por lista. El conversor GPU consume los argumentos indirectos y respeta el buffer de conteo y la capacidad de los buffers auxiliares.
+
+La prueba sintética traduce un mesh de triángulo y verifica por readback los 256 píxeles del render target bajo Wine y VKD3D-Proton en la Radeon RX 5500M. La integración cubre geometría triangular con atributos por vértice. Otra prueba en la RX 5500M comprueba que el conversor indirecto recorta los grupos a la capacidad y deja sin trabajo los registros fuera del conteo. Falta medir el rendimiento con los pipelines del título y verificar las variantes que requieren etapas de amplificación o atributos por primitiva.
