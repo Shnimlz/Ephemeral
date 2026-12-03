@@ -238,6 +238,62 @@ impl Shader {
             .clone()
     }
 
+    /// Shared metadata for a generated half of a mesh pipeline.
+    fn mesh_stage(&self, stage: &'static str, translated: Translated) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: format!("{}-mesh-{stage}", self.hash),
+            container: Vec::new(),
+            ambient: None,
+            bakes: false,
+            #[cfg(feature = "diagnostics")]
+            peds: false,
+            bvh_input: false,
+            translated: OnceLock::from(Some(translated)),
+            masked: false,
+            masked_twin: OnceLock::new(),
+        })
+    }
+
+    fn mesh_fallback(&self) -> Option<(Arc<Shader>, Arc<Shader>, ephemeral_shader::emit::MeshAsCompute)> {
+        use ephemeral_shader::emit::{self, SLOT_MESH_INDICES, SLOT_MESH_VERTICES};
+        let native = self.translated()?;
+        let (compute, layout) = emit::translate_mesh_as_compute(&self.container)
+            .inspect_err(|error| tracing::warn!(%error, shader = %self.hash, "mesh compute translation failed"))
+            .ok()?;
+        let vertex = emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
+            .inspect_err(|error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"))
+            .ok()?;
+        let compute = self.mesh_stage("compute", Translated {
+            host: compute,
+            threads: None,
+            used: native.used.clone(),
+            stores: native.stores,
+            stores_by_address: native.stores_by_address,
+            picks: Default::default(),
+        });
+        let vertex = self.mesh_stage("vertex", Translated {
+            host: emit::HostShader {
+                stage: ephemeral_shader::HwStage::Vs,
+                dxil: vertex,
+                user_data: Vec::new(),
+                static_samplers: Vec::new(),
+                samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: vec![SLOT_MESH_INDICES, SLOT_MESH_VERTICES],
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+            },
+            threads: None,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            picks: Default::default(),
+        });
+        Some((compute, vertex, layout))
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<ephemeral_shader::NativeProgram>> {
         use ephemeral_shader::{Container, FourCC};

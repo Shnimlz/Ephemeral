@@ -613,6 +613,7 @@ pub(crate) struct State {
     ambient_tables: Vec<(u8, u32)>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    mesh_at: [u64; 2],
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
@@ -1826,6 +1827,10 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
+        self.prepare_pipeline(list, p, indexed)
+    }
+
+    fn prepare_pipeline(&mut self, list: &HostList, p: &HostPipeline, indexed: bool) -> bool {
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
@@ -2147,6 +2152,28 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                use ephemeral_shader::emit::{SLOT_MESH_INDICES, SLOT_MESH_VERTICES};
+                if p.mesh_compute.is_some() || (compute && self.mesh_at != [0, 0]) {
+                    let address = match slot {
+                        SLOT_MESH_VERTICES => Some(self.mesh_at[0]),
+                        SLOT_MESH_INDICES => Some(self.mesh_at[1]),
+                        _ => None,
+                    };
+                    if let Some(address) = address {
+                        if address == 0 {
+                            return false;
+                        }
+                        // SAFETY: the open list retains the scratch buffer.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, address);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, address);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if slot == ephemeral_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -3826,10 +3853,156 @@ impl State {
         }
     }
 
+    fn mesh_scratch(
+        list: &HostList,
+        layout: ephemeral_shader::emit::MeshAsCompute,
+        groups: u32,
+    ) -> Option<ID3D12Resource> {
+        let vertices = (u64::from(groups) * u64::from(layout.max_vertices)
+            * u64::from(layout.vertex_dwords) * 4).next_multiple_of(256);
+        let indices = u64::from(groups) * u64::from(layout.max_primitives) * 12;
+        let size = vertices.checked_add(indices)?;
+        if size == 0 || size > 64 << 20 {
+            return None;
+        }
+        list.mesh_scratch(false, size)
+    }
+
+    fn mesh_bind_compute(&mut self, list: &HostList, compute: &HostPipeline) -> bool {
+        let saved = std::mem::replace(&mut self.compute, self.graphics.clone());
+        let bound = self.bind(list, compute, true);
+        self.compute = saved;
+        bound
+    }
+
+    fn mesh_as_compute(&mut self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
+        let Some((compute, layout)) = &p.mesh_compute else { return false };
+        if groups == 0 || groups > 65_535 {
+            return false;
+        }
+        let Some(scratch) = Self::mesh_scratch(list, *layout, groups) else { return false };
+        let vertex_bytes = (u64::from(groups) * u64::from(layout.max_vertices)
+            * u64::from(layout.vertex_dwords) * 4).next_multiple_of(256);
+        // SAFETY: the buffer is live and kept by the list.
+        let base = unsafe { scratch.GetGPUVirtualAddress() };
+        self.mesh_at = [base, base + vertex_bytes];
+        let bound = self.with_mesh_output(list, p, compute, |l| {
+            // SAFETY: an open list with the compute and graphics halves bound in turn.
+            unsafe { l.Dispatch(groups, 1, 1) };
+        }, |l| {
+            // SAFETY: the generated vertex shader reads the compute output.
+            unsafe { l.DrawInstanced(groups * layout.max_primitives * 3, 1, 0, 0) };
+        });
+        self.mesh_at = [0; 2];
+        bound
+    }
+
+    fn indirect_mesh_as_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        args: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        stride: u32,
+        records: u32,
+    ) -> bool {
+        let Some((compute, layout)) = &p.mesh_compute else { return false };
+        if records == 0 {
+            return true;
+        }
+        // Match the bounded per-record scratch policy of GTA-67.
+        let vertex_stride = u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4;
+        let index_stride = u64::from(layout.max_primitives) * 12;
+        let cap = ((1 << 20) / vertex_stride.max(1))
+            .min((256 << 10) / index_stride.max(1))
+            .min(65_535) as u32;
+        if cap == 0 {
+            return false;
+        }
+        let Some(dispatch) = host_signature(2, 12) else { return false };
+        let Some(draw) = host_signature(0, 16) else { return false };
+        let Some(scratch) = Self::mesh_scratch(list, *layout, cap) else { return false };
+        let Some(bounded) = crate::indirect::bound(list, args, count, (10, stride, records)) else {
+            return false;
+        };
+        let Some(output) = crate::indirect::mesh_arguments(
+            list, &bounded, count, stride, records, cap, layout.max_primitives * 3,
+        ) else {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            return false;
+        };
+        // SAFETY: the list retains the buffer and the offset lies in it.
+        let base = unsafe { scratch.GetGPUVirtualAddress() };
+        self.mesh_at = [base, base + (vertex_stride * u64::from(cap)).next_multiple_of(256)];
+        let mut ran = true;
+        for index in 0..records {
+            let offset = u64::from(index) * 32;
+            ran = self.with_mesh_output(list, p, compute, |l| {
+                // SAFETY: live arguments in INDIRECT_ARGUMENT and open list.
+                unsafe { l.ExecuteIndirect(&dispatch, 1, &output, offset, None, 0) };
+            }, |l| {
+                // SAFETY: same buffer, at the draw portion of this record.
+                unsafe { l.ExecuteIndirect(&draw, 1, &output, offset + 16, None, 0) };
+            });
+            if !ran {
+                break;
+            }
+        }
+        // SAFETY: the converter left this buffer in INDIRECT_ARGUMENT.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &output, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        self.mesh_at = [0; 2];
+        ran
+    }
+
+    fn with_mesh_output(
+        &mut self, list: &HostList, p: &HostPipeline, compute: &HostPipeline,
+        dispatch: impl FnOnce(&ID3D12GraphicsCommandList),
+        draw: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> bool {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        if !self.mesh_bind_compute(list, compute) {
+            return false;
+        }
+        let l = &list.list;
+        dispatch(l);
+        // SAFETY: order scratch UAV writes before the vertex shader's reads.
+        unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+        if !self.prepare_pipeline(list, p, false) {
+            return false;
+        }
+        // SAFETY: an open list with the generated graphics pipeline bound.
+        unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
+        draw(l);
+        // SAFETY: order the read before another mesh dispatch reuses the scratch buffer.
+        unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.drew(Some(p));
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_compute.is_some()
+        {
+            let ran = self.mesh_as_compute(list, p, x);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -4733,6 +4906,21 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH && p.mesh_compute.is_some() {
+            self.window = None;
+            self.batch = None;
+            args.refresh(list, arguments, len);
+            if let Some((buffer, at)) = &counter {
+                buffer.refresh(list, *at, 4);
+            }
+            let count = counter.as_ref().map(|(buffer, at)| (&buffer.buffer, buffer.offset(*at)));
+            if self.indirect_mesh_as_compute(list, p, (&args.buffer, args.offset(arguments)), count, stride, max) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            why("mesh compute scratch, converter or binding failed");
+            return unrun(kind, Unrun::NoPipeline);
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

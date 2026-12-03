@@ -366,6 +366,68 @@ pub(crate) fn bound(
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
+// Convert bounded mesh records on the GPU, since preceding shaders can
+// produce both the records and the count.
+const MESH_ARGUMENTS: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer C : register(b0) {
+    uint stride; uint records; uint cap; uint vertices;
+    uint has_count; uint count_offset;
+};
+ByteAddressBuffer args : register(t0);
+ByteAddressBuffer count_args : register(t1);
+RWByteAddressBuffer output_args : register(u0);
+[RootSignature(RS)] [numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= records) return;
+    uint n = records;
+    if (has_count) n = min(n, count_args.Load(count_offset));
+    uint x = id.x < n ? min(args.Load(id.x * stride), cap) : 0;
+    output_args.Store3(id.x * 32, uint3(x, 1, 1));
+    output_args.Store4(id.x * 32 + 16, uint4(x * vertices, 1, 0, 0));
+}
+"#;
+
+pub(crate) fn mesh_arguments(
+    list: &HostList,
+    bounded: &ID3D12Resource,
+    count: Option<(&ID3D12Resource, u64)>,
+    stride: u32,
+    records: u32,
+    cap: u32,
+    vertices: u32,
+) -> Option<ID3D12Resource> {
+    static CONVERTER: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    let host = host()?;
+    let p = CONVERTER.get_or_init(|| make_from(&host.device, MESH_ARGUMENTS)
+        .inspect_err(|error| tracing::warn!(%error, "mesh indirect converter failed"))
+        .ok()).as_ref()?;
+    let output = list.mesh_scratch(true, u64::from(records) * 32)?;
+    let count_offset = u32::try_from(count.map_or(0, |(_, offset)| offset)).ok()?;
+    let constants = [stride, records, cap, vertices, u32::from(count.is_some()), count_offset];
+    let l = &list.list;
+    use crate::host::transition;
+    const IA: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    const SRV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // SAFETY: live resources and an open list. The scratch output enters UAV
+    // state by promotion from COMMON and is transitioned before execution.
+    unsafe {
+        l.ResourceBarrier(&[transition(bounded, IA, SRV)]);
+        l.SetComputeRootSignature(&p.root);
+        l.SetPipelineState(&p.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, bounded.GetGPUVirtualAddress());
+        l.SetComputeRootShaderResourceView(2, count.map_or(bounded, |(buffer, _)| buffer).GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+        l.Dispatch(records.div_ceil(64), 1, 1);
+        l.ResourceBarrier(&[
+            transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, IA),
+            transition(bounded, SRV, IA),
+        ]);
+    }
+    Some(output)
+}
+
 /// [`bound`] for a window of records clamped ahead of the draws that will
 /// read them (`crate::draw`'s windows; no count buffer). The records past
 /// the ones the title filled are whatever the buffer holds, and each
@@ -577,7 +639,7 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

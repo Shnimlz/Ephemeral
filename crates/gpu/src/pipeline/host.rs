@@ -506,6 +506,7 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    pub(crate) mesh_compute: Option<(Box<HostPipeline>, ephemeral_shader::emit::MeshAsCompute)>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -571,8 +572,24 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        if let Some(mesh) = mesh
+            && !host()?.mesh_shaders()
+        {
+            let (compute, vertex, layout) = mesh.mesh_fallback()?;
+            let compute = Self::new(&[compute], None)?;
+            let mut shaders = vec![vertex];
+            shaders.extend(find("pixel").cloned());
+            let graphics = g.cloned().map(|mut state| {
+                state.inputs.clear();
+                state.names.clear();
+                state.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                state
+            });
+            let mut pipeline = Self::new(&shaders, graphics.as_ref())?;
+            pipeline.mesh = true;
+            pipeline.mesh_compute = Some((Box::new(compute), layout));
+            tracing::info!(shader = %mesh.hash, "mesh pipeline compiled as compute and draw");
+            return Some(pipeline);
         }
         for (s, _) in &stages {
             s.translated()?;
@@ -759,6 +776,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                mesh_compute: None,
                 compute: true,
                 mesh: false,
                 pso,
@@ -812,6 +830,7 @@ impl HostPipeline {
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                mesh_compute: None,
                 compute: false,
                 mesh: true,
                 pso,
@@ -928,6 +947,7 @@ impl HostPipeline {
             "host graphics state"
         );
         Some(HostPipeline {
+            mesh_compute: None,
             compute: false,
             mesh: false,
             pso,

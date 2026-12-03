@@ -1527,6 +1527,7 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    mesh_scratch: Mutex<[Option<(ID3D12Resource, u64)>; 2]>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
     batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
@@ -5219,6 +5220,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                mesh_scratch: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
@@ -8934,6 +8936,26 @@ impl HostList {
             // It ends the list common, as every scratch buffer does.
             self.indirect_common(&old_buf);
             self.keep(&old_buf);
+        }
+        Some(buffer)
+    }
+
+    /// Per-list geometry and converted arguments. Previous allocations
+    /// stay alive when a larger dispatch replaces them during recording.
+    pub(crate) fn mesh_scratch(&self, arguments: bool, size: u64) -> Option<ID3D12Resource> {
+        let mut buffers = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut buffers[usize::from(arguments)];
+        if let Some((buffer, capacity)) = slot
+            && *capacity >= size
+        {
+            return Some(buffer.clone());
+        }
+        let capacity = size.next_multiple_of(64 << 10);
+        let buffer = host()?.uav_buffer(capacity)?;
+        let previous = slot.replace((buffer.clone(), capacity));
+        drop(buffers);
+        if let Some((buffer, _)) = previous {
+            self.keep(&buffer);
         }
         Some(buffer)
     }

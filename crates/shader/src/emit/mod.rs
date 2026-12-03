@@ -531,16 +531,18 @@ thread_local! {
     static MESH_LAYOUT: std::cell::Cell<Option<MeshAsCompute>> = const { std::cell::Cell::new(None) };
 }
 
+struct MeshComputeScope;
+
+impl Drop for MeshComputeScope {
+    fn drop(&mut self) {
+        MESH_COMPUTE.set(false);
+        MESH_LAYOUT.set(None);
+    }
+}
+
 /// Translates mesh output into raw vertex and index UAVs.
 pub fn translate_mesh_as_compute(container: &[u8]) -> Result<(HostShader, MeshAsCompute), ShaderError> {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            MESH_COMPUTE.set(false);
-            MESH_LAYOUT.set(None);
-        }
-    }
-    let _restore = Restore;
+    let _restore = MeshComputeScope;
     MESH_COMPUTE.set(true);
     let shader = translate(container)?;
     let layout = MESH_LAYOUT.take().ok_or(ShaderError::Unsupported {
@@ -2256,6 +2258,202 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    fn mesh_compute_translates_triangle_and_generates_vertex_stage() {
+        let mesh = triangle_mesh(TRIANGLE).unwrap();
+        let _restore = MeshComputeScope;
+        MESH_COMPUTE.set(true);
+        let compute = triangle_mesh(TRIANGLE).unwrap();
+        let layout = MESH_LAYOUT.take().unwrap();
+        assert_eq!(compute.stage, HwStage::Cs);
+        assert_eq!((layout.max_vertices, layout.max_primitives, layout.vertex_dwords), (32, 32, 4));
+        assert!(compute.root_uavs.contains(&SLOT_MESH_VERTICES));
+        assert!(compute.root_uavs.contains(&SLOT_MESH_INDICES));
+        let vertex = mesh_vertex_shader(&mesh.dxil, layout.vertex_dwords).unwrap();
+        assert!(Container::parse(&vertex).unwrap().part(FourCC::DXIL).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mesh_compute_triangle_draws_on_d3d12() {
+        use super::host::Host;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let host = Host::new(false).expect("D3D12 hardware adapter");
+        let mesh = triangle_mesh(TRIANGLE).unwrap();
+        let _mode = MeshComputeScope;
+        MESH_COMPUTE.set(true);
+        let compute = triangle_mesh(TRIANGLE).unwrap();
+        let layout = MESH_LAYOUT.take().unwrap();
+        let vertex = HostShader {
+            stage: HwStage::Vs,
+            dxil: mesh_vertex_shader(&mesh.dxil, layout.vertex_dwords).unwrap(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![SLOT_MESH_INDICES, SLOT_MESH_VERTICES],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+        };
+        let pixel = constant_color();
+        let compute_root = host.root_signature_for(&[(&compute, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+        let graphics_root = host.root_signature_for(&[(&vertex, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        let dev = &host.device;
+        // SAFETY: plain D3D12 setup and one submission waited for.
+        unsafe {
+            let cpso = host.compute_pipeline_with(&compute_root, &compute.dxil).unwrap();
+            let mut gd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&graphics_root),
+                VS: code(&vertex.dxil),
+                PS: code(&pixel),
+                SampleMask: u32::MAX,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            gd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            gd.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+            gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            let gpso: ID3D12PipelineState = dev.CreateGraphicsPipelineState(&gd).unwrap();
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let tex = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut rt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &tex, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt).unwrap();
+            let rt = rt.unwrap();
+            let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let rb_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256 * 16,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+            let rb = rb.unwrap();
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            dev.CreateRenderTargetView(&rt, None, rtv);
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cpso).unwrap();
+            let transition = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(resource),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 65536,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let scratch = || {
+                let mut resource: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut resource).unwrap();
+                resource.unwrap()
+            };
+            let vertices = scratch();
+            let indices = scratch();
+            l.SetComputeRootSignature(&compute_root);
+            l.SetComputeRoot32BitConstant(0, 0, 0);
+            l.SetComputeRootUnorderedAccessView(1, indices.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(2, vertices.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+            l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(None),
+                    }),
+                },
+            }]);
+            l.SetPipelineState(&gpso);
+            l.SetGraphicsRootSignature(&graphics_root);
+            l.SetGraphicsRoot32BitConstant(0, 0, 0);
+            l.SetGraphicsRootUnorderedAccessView(1, indices.GetGPUVirtualAddress());
+            l.SetGraphicsRootUnorderedAccessView(2, vertices.GetGPUVirtualAddress());
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 16 }]);
+            l.OMSetRenderTargets(1, Some(&rtv), false, None);
+            l.ClearRenderTargetView(rtv, &[0.0; 4], None);
+            l.DrawInstanced(layout.max_primitives * 3, 1, 0, 0);
+            l.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 16, Height: 16, Depth: 1, RowPitch: 256 },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rt),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            l.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while fence.GetCompletedValue() < 1 {
+                assert!(std::time::Instant::now() < deadline, "GPU fence did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let bytes = std::slice::from_raw_parts(p as *const u8, 256 * 16);
+            let drawn = (0..16).flat_map(|y| (0..16).map(move |x| y * 256 + x * 4)).filter(|&o| bytes[o] != 0).count();
+            rb.Unmap(0, None);
+            assert_eq!(drawn, 256, "the triangle covers {drawn} of 256 texels");
+        }
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
