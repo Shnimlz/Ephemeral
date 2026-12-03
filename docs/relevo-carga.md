@@ -6,12 +6,12 @@ Ephemeral ya entra en la transición 3D con su propio ejecutable y backend. El u
 
 El código actual está en `0536b09`. Las mediciones de abajo se hicieron antes de ese commit, sobre `65a41c1` con los cambios locales de baricéntricas y direcciones de vistas. La máquina de referencia usó RX 5500M, RADV 26.3.1, Wine 11.22 y VKD3D-Proton `020fc9441762f67+` de GE-Proton 11-16, con perfil Series S a 720p y un overlay local de tres TTPF. El par de DLL D3D12 proviene de GE-Proton y el proceso se ejecutó con Wine del sistema.
 
-| Corrida o prueba local | Qué confirmó |
-| --- | --- |
-| `local/runs/20261203-112335-C96V25/runtime.log` | El vigilante detuvo la prueba a los 57,6 s por alcanzar 85 °C en CPU. `rc=-15` corresponde a su señal de terminación. La aplicación seguía presentando durante la carga. |
-| `local/runs/20261203-112637-XRzG64/runtime.log` | Alcanzó el límite de 300 s con el fallback de baricéntricas. En el tramo 3D hubo cientos y luego más de mil dibujos por fotograma. El registro mostró cuatro rechazos compute relacionados con la lectura de descriptores como datos. |
+| Corrida o prueba local                          | Qué confirmó                                                                                                                                                                                                                                                                                             |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local/runs/20261203-112335-C96V25/runtime.log` | El vigilante detuvo la prueba a los 57,6 s por alcanzar 85 °C en CPU. `rc=-15` corresponde a su señal de terminación. La aplicación seguía presentando durante la carga.                                                                                                                                 |
+| `local/runs/20261203-112637-XRzG64/runtime.log` | Alcanzó el límite de 300 s con el fallback de baricéntricas. En el tramo 3D hubo cientos y luego más de mil dibujos por fotograma. El registro mostró cuatro rechazos compute relacionados con la lectura de descriptores como datos.                                                                    |
 | `local/runs/20261203-113947-BhPZaB/runtime.log` | Creó en vivo los cuatro pipelines compute corregidos. Con tres workers, al final de la transición 3D registró 6,7–7,5 FPS y 1.844–2.007 dibujos por fotograma. Alcanzó el límite de 155 s con `rc=124`, máximas de 83,9 °C en CPU y 43 °C en GPU. Sus capturas periódicas se tomaron antes de ese tramo. |
-| `local/fallback-next-pso.log` | 39/39 PSO reproducidos en la RX 5500M. Incluye los 35 casos capturados de baricéntricas y los cuatro compute. La sonda de arranque en un prefijo Wine nuevo también confirmó la copia D3D12 de 4.096 bytes. |
+| `local/fallback-next-pso.log`                   | 39/39 PSO reproducidos en la RX 5500M. Incluye los 35 casos capturados de baricéntricas y los cuatro compute. La sonda de arranque en un prefijo Wine nuevo también confirmó la copia D3D12 de 4.096 bytes.                                                                                              |
 
 ### Qué se corrigió
 
@@ -22,6 +22,8 @@ El código actual está en `0536b09`. Las mediciones de abajo se hicieron antes 
 ## Qué investigar ahora
 
 Empieza por el aviso `placed unordered texture view not mirrored (null: writes through it are lost)`. En [descriptor/host.rs](../crates/gpu/src/descriptor/host.rs), `placed_texture` acepta texturas `View::Placed(false, …)` para lectura. En `make`, las texturas colocadas que no pasan por esa ruta ni son buffers se quedan sin una vista del host para las escrituras. En el registro se ven descriptores con dirección cero. Falta establecer cómo se identifica el recurso y qué trabajos consumen esas escrituras. El aviso por sí solo no explica toda la geometría ausente.
+
+Corrida del 3 de diciembre de 2026 a las 12:08 (`local/runs/20261203-120842-3TVphd`, código actual `0536b09`, tres workers, sesión `local/amd-ge-live`): el vigilante la detuvo a los 194 s por temperatura (CPU 89,1 °C, `rc=-15`). Seguía en la ilustración de carga (`frames/frame-4784.png`, 30 FPS, 8–9 dibujos por fotograma) y nunca llegó al tramo 3D. Los pipelines pendientes bajaron de 2.571 a unos 808 «being made» y todos los que se compilaron al final eran compute. Así que lo que frena la transición es la cola de compilación y las paradas térmicas, y hasta entonces no se puede evaluar si faltan texturas o geometría. La caché de pipelines (`local/amd-ge-live/cache/pipelines`) existe, por lo que repetir la corrida con la misma sesión debería arrancar con menos pendientes. Una parada térmica previa fue causada por dos procesos `rg` del IDE que usaban la CPU: cerrar el IDE o esperar a que enfríe antes de lanzar.
 
 Medición del 3 de diciembre sobre `local/runs/20261203-113947-BhPZaB/runtime.log`: el aviso aparece 13 veces y todas con `address=0x0` (palabras 10 y 11 de la vista en cero), así que `texture_at` no tiene dirección para identificar el recurso. Los formatos son BC1 (71), BC5 (83) y BC7 (99), con dimensión UAV 4 y 5 (2D y 2D array). Son vistas de escritura sobre texturas comprimidas, típicas de un paso de compresión por cómputo. D3D12 en PC no admite UAV directos sobre formatos BC, de modo que un arreglo necesitaría una vista de enteros por bloque (`R32G32_UINT` o `R32G32B32A32_UINT`) sobre el mismo recurso. Con tan pocas vistas y sin dirección, esto no explica por sí solo la geometría ausente: primero conviene averiguar qué descriptor las crea con dirección cero.
 
@@ -85,8 +87,7 @@ Un control con `EPHEMERAL_PIPELINE_COMPUTE_WAIT=0` usa el presupuesto ordinario.
 Puede omitir despachos compute aún sin pipeline. Validar la imagen por separado.
 
 El control `local/runs/20261202-224028-ZRDHi6`, con el mismo overlay y
-`EPHEMERAL_PIPELINE_COMPUTE_WAIT=0`, llegó al límite de 330 s (331 s, código
-124) sin el cierre del watchdog. En la transición hubo muestras de 1.2 a
+`EPHEMERAL_PIPELINE_COMPUTE_WAIT=0`, llegó al límite de 330 s (331 s, código 124) sin el cierre del watchdog. En la transición hubo muestras de 1.2 a
 24.2 FPS y cientos de draws omitidos por pipelines pendientes. Esto valida
 una mitigación en esa corrida. La compilación y la integridad visual siguen
 abiertas.
@@ -139,23 +140,23 @@ Comparar capturas del mismo tramo con el overlay y con el paquete original. Si a
 
 ## Rutas para retomar el trabajo
 
-| Ruta | Qué buscar |
-| --- | --- |
-| [src/boot.rs](../src/boot.rs) | Perfil Series S, montajes `G:` y `T:`, sesión de guardado y arranque del título |
-| [files.rs](../crates/hle/src/modules/files.rs) | `mount_at`, `translate`, `verbatim`, enumeración y APIs de apertura |
-| [dstorage.rs](../crates/hle/src/modules/dstorage.rs) | `open_file`, `stream_log`, publicación de estados y destinos físicos |
-| [crash.rs](../crates/loader/src/crash.rs) | Registros, pila y continuación diagnóstica restringida |
-| [Gaby/runtime/shims](../../Gaby/runtime/shims) | `file_system.cpp` y `dstorage.cpp`; referencia para rutas, aperturas y texturas |
-| `~/Github/refs/` | GTA-67, XCL, jaxe, ReVIctoryRe y VIctory-xmem |
-| `/mnt/hdd1tb/SCARLET` | Paquete local de prueba, fuera de Git |
-| `local/amd-ge-live` | Sesión actual: `Ephemeral.exe`, prefijo Wine, DLL x64, caché y datos privados |
+| Ruta                                                 | Qué buscar                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------- |
+| [src/boot.rs](../src/boot.rs)                        | Perfil Series S, montajes `G:` y `T:`, sesión de guardado y arranque del título |
+| [files.rs](../crates/hle/src/modules/files.rs)       | `mount_at`, `translate`, `verbatim`, enumeración y APIs de apertura             |
+| [dstorage.rs](../crates/hle/src/modules/dstorage.rs) | `open_file`, `stream_log`, publicación de estados y destinos físicos            |
+| [crash.rs](../crates/loader/src/crash.rs)            | Registros, pila y continuación diagnóstica restringida                          |
+| [Gaby/runtime/shims](../../Gaby/runtime/shims)       | `file_system.cpp` y `dstorage.cpp`; referencia para rutas, aperturas y texturas |
+| `~/Github/refs/`                                     | GTA-67, XCL, jaxe, ReVIctoryRe y VIctory-xmem                                   |
+| `/mnt/hdd1tb/SCARLET`                                | Paquete local de prueba, fuera de Git                                           |
+| `local/amd-ge-live`                                  | Sesión actual: `Ephemeral.exe`, prefijo Wine, DLL x64, caché y datos privados   |
 
 ## Registros históricos
 
-| Evidencia local | Resultado |
-| --- | --- |
+| Evidencia local                                     | Resultado                                                                                      |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `local/runs/20261202-220719-kfWWZQ/runtime.log:103` | Primera traza de `G:\.\data\ttdb\graphics\ttdb_graphics.ttpf` con la ruta del host mal formada |
-| `local/runs/20261202-220909-Y18Y96/` | Tras la corrección: 120 s sin excepción, pantalla de carga en `frames/frame-512.png` |
-| `local/runs/20261202-185159-0fegiB/runtime.log:536` | Con `EPHEMERAL_SKIP_INT3=1`, el resultado nulo seguía siendo fatal (antes de la corrección) |
+| `local/runs/20261202-220909-Y18Y96/`                | Tras la corrección: 120 s sin excepción, pantalla de carga en `frames/frame-512.png`           |
+| `local/runs/20261202-185159-0fegiB/runtime.log:536` | Con `EPHEMERAL_SKIP_INT3=1`, el resultado nulo seguía siendo fatal (antes de la corrección)    |
 
 Mantener binarios, guardados, capturas, catálogos y logs fuera de Git. Respetar los requisitos de integridad del ejecutable.
