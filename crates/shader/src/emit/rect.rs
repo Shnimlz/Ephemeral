@@ -1,4 +1,6 @@
-//! The geometry shader that completes the console's rectangle lists (list
+//! Geometry shaders for manual barycentrics and the console's rectangle lists.
+//!
+//! The rectangle stage completes the console's rectangle lists (list
 //! topology 17, pipeline topology type 19). A rectangle comes as three
 //! vertices, three corners of a screen-aligned rectangle; the hardware
 //! draws the whole rectangle and continues every vertex shader output
@@ -27,6 +29,7 @@
 //! first vertex follows from the hardware's provoking-vertex setting for
 //! triangles; it is not measured on a rectangle.
 
+use super::bary_gs::{WEIGHTS, corner_source, match_source, synthetic};
 use super::bitcode::{Attr, Bin, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Geometry, Shader};
@@ -48,24 +51,48 @@ const MAX_SCALARS: u32 = 1024;
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
-    let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
-        let c = Container::parse(dxil)?;
-        match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
-            None => Ok(Vec::new()),
-        }
-    };
-    let outputs = sig(vs, FourCC::OSG1)?;
-    let wanted = match ps {
-        Some(ps) => sig(ps, FourCC::ISG1)?,
-        None => Vec::new(),
-    };
-    build(outputs, &wanted)
+    let wanted = ps
+        .map(|code| sig_of(code, FourCC::ISG1))
+        .transpose()?
+        .unwrap_or_default();
+    geometry(sig_of(vs, FourCC::OSG1)?, &wanted, true)
 }
 
-/// [`rect_list_gs`] from the vertex shader's outputs and the pixel
-/// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+fn sig_of(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, ShaderError> {
+    let container = Container::parse(dxil)?;
+    container
+        .part(fourcc)
+        .map_or_else(|| Ok(Vec::new()), |part| super::signature(part.data))
+}
+
+/// Whether a translated pixel shader needs the geometry stage's outputs.
+pub fn needs_barycentric_gs(ps: &[u8]) -> Result<bool, ShaderError> {
+    Ok(sig_of(ps, FourCC::ISG1)?.iter().any(synthetic))
+}
+
+/// A geometry shader for lowered barycentrics, or none if the pixel shader
+/// does not need the extra interpolants. The generated semantics match by name.
+pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Option<Vec<u8>>, ShaderError> {
+    let wanted = sig_of(ps, FourCC::ISG1)?;
+    if !wanted.iter().any(synthetic) {
+        return Ok(None);
+    }
+    geometry(sig_of(vs, FourCC::OSG1)?, &wanted, false).map(Some)
+}
+
+#[cfg(test)]
+fn build(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    geometry(outputs, ps_inputs, true)
+}
+
+/// Generates an identity triangle or the console rectangle's two triangles.
+/// The barycentric relay is adapted from RAZDA4A-XEN bc4fa38 and a62a2c3
+/// (GPL-3.0-or-later).
+fn geometry(
+    mut outputs: Vec<SigElement>,
+    ps_inputs: &[SigElement],
+    rectangle: bool,
+) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -74,7 +101,9 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         .iter()
         .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
     else {
-        return Err(unsupported("a rectangle list without a four-component position"));
+        return Err(unsupported(
+            "a rectangle list without a four-component position",
+        ));
     };
     for e in &mut outputs {
         // Interpolation as `emit_program` declares a vertex shader's
@@ -88,10 +117,47 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         e.usage = (1 << e.cols) - 1;
     }
     let mut s = Shader::new(false);
+    let vertices = if rectangle { VERTICES } else { 3 };
     s.geometry = Some(Geometry {
-        max_vertices: VERTICES,
+        max_vertices: vertices,
     });
-    s.inputs = outputs.clone();
+    let barycentrics = ps_inputs.iter().any(synthetic);
+    s.inputs = outputs;
+    let mut passthrough = Vec::new();
+    let mut outputs = Vec::new();
+    for (id, source) in s.inputs.iter().enumerate() {
+        let mut output = source.clone();
+        if barycentrics {
+            let wanted = ps_inputs.iter().find(|input| {
+                input.kind == source.kind
+                    && input.index == source.index
+                    && input.name.eq_ignore_ascii_case(&source.name)
+            });
+            if let Some(wanted) = wanted {
+                // D3D12 requires identical register locations across this link,
+                // including the column of a packed element.
+                if wanted.cols > source.cols {
+                    return Err(unsupported("a pixel input wider than its vertex output"));
+                }
+                output.row = wanted.row;
+                output.col = wanted.col;
+                output.cols = wanted.cols;
+                output.usage = (1 << wanted.cols) - 1;
+            } else if output.kind == 0 {
+                continue;
+            } else if ps_inputs.iter().any(|e| e.row == output.row)
+                || outputs.iter().any(|e: &SigElement| e.row == output.row)
+            {
+                let free = |row| ps_inputs.iter().chain(&outputs).all(|e| e.row != Some(row));
+                output.row = Some((0..32).find(|&row| free(row)).ok_or_else(|| {
+                    unsupported("no geometry output register for a system value")
+                })?);
+                output.col = 0;
+            }
+        }
+        passthrough.push(id);
+        outputs.push(output);
+    }
     // The primitive id the pixel shader declares, as one more output.
     let wanted = ps_inputs
         .iter()
@@ -118,10 +184,30 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         }
         None => None,
     };
+    let mut flat = Vec::new();
+    let mut weights = Vec::new();
+    for e in ps_inputs.iter().filter(|e| synthetic(e)) {
+        let id = outputs.len();
+        let interp = if e.name == WEIGHTS {
+            weights.push(id);
+            2
+        } else if let Some((corner, column, source)) = corner_source(&e.name) {
+            let source = match_source(&s.inputs, e, source, column)?;
+            flat.push((id, source, usize::from(column), corner));
+            1
+        } else {
+            continue;
+        };
+        outputs.push(SigElement {
+            interp,
+            usage: (1 << e.cols) - 1,
+            ..e.clone()
+        });
+    }
     let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
-    if scalars * VERTICES > MAX_SCALARS {
+    if scalars * vertices > MAX_SCALARS {
         return Err(unsupported(
-            "a rectangle list with more output components than a geometry shader emits",
+            "more output components than a geometry shader emits",
         ));
     }
     s.outputs = outputs;
@@ -137,71 +223,66 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         corners.push(columns);
     }
 
-    // One positive w, and no two vertices in one place.
-    let (x, y, w) = (
-        corners[position][0],
-        corners[position][1],
-        corners[position][3],
-    );
-    let zero = s.m.f32(0);
-    let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
-    for &other in &w[1..] {
-        let one_w = same(&mut s, other, w[0]);
-        plain = both(&mut s, plain, one_w);
-    }
-    for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-        let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
-        let together = both(&mut s, same_x, same_y);
-        let apart = not(&mut s, together);
-        plain = both(&mut s, plain, apart);
-    }
-    // corner[i]: vertex i is the corner between the other two (the first
-    // that shares x with one of them and y with the other).
-    let mut corner: Vec<V> = Vec::new();
-    for i in 0..3 {
-        let (a, c) = ((i + 1) % 3, (i + 2) % 3);
-        let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
-        let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
-        let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
-        let shares = either(&mut s, one, other);
-        let mut here = both(&mut s, shares, plain);
-        for &found in &corner {
-            let earlier = not(&mut s, found);
-            here = both(&mut s, here, earlier);
+    let rectangle_corners = if rectangle {
+        // One positive w, and no two vertices in one place.
+        let (x, y, w) = (
+            corners[position][0],
+            corners[position][1],
+            corners[position][3],
+        );
+        let zero = s.m.f32(0);
+        let mut plain = s.m.cmp(b, pred::OGT, w[0], zero);
+        for &other in &w[1..] {
+            let one_w = same(&mut s, other, w[0]);
+            plain = both(&mut s, plain, one_w);
         }
-        corner.push(here);
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            let (same_x, same_y) = (same(&mut s, x[i], x[j]), same(&mut s, y[i], y[j]));
+            let together = both(&mut s, same_x, same_y);
+            let apart = not(&mut s, together);
+            plain = both(&mut s, plain, apart);
+        }
+        // corner[i]: vertex i is the corner between the other two (the first
+        // that shares x with one of them and y with the other).
+        let mut corner: Vec<V> = Vec::new();
+        for i in 0..3 {
+            let (a, c) = ((i + 1) % 3, (i + 2) % 3);
+            let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
+            let (xc, ya) = (same(&mut s, x[i], x[c]), same(&mut s, y[i], y[a]));
+            let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
+            let shares = either(&mut s, one, other);
+            let mut here = both(&mut s, shares, plain);
+            for &found in &corner {
+                let earlier = not(&mut s, found);
+                here = both(&mut s, here, earlier);
+            }
+            corner.push(here);
+        }
+
+        Some(corner)
+    } else {
+        None
+    };
+
+    let mut emitted = Vec::new();
+    for (output, &id) in passthrough.iter().enumerate() {
+        let columns = &corners[id][..usize::from(s.outputs[output].cols)];
+        let float = s.inputs[id].comp == 9;
+        emitted.push(
+            columns
+                .iter()
+                .map(|&values| {
+                    primitive_vertices(&mut s, rectangle_corners.as_deref(), values, float)
+                })
+                .collect::<Vec<_>>(),
+        );
     }
 
-    // What the six emitted vertices carry: [element][column][vertex].
-    let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
-    for (id, columns) in corners.iter().enumerate() {
-        let float = s.inputs[id].comp == 9;
-        let mut out = Vec::new();
-        for &[p0, p1, p2] in columns {
-            // The fourth vertex: `a + b - corner`. Integers (flat), and
-            // three vertices without a corner, keep the first vertex's
-            // value; the second triangle of the latter is then empty.
-            let mut fourth = p0;
-            if float {
-                for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let sum = s.m.bin(b, Bin::Add, a, c);
-                    let opposite = s.m.bin(b, Bin::Sub, sum, at);
-                    fourth = s.m.select(b, corner[k], opposite, fourth);
-                }
-            }
-            // Corner first: (v0, v1, v3), (v0, v3, v2). Second: (v0, v1,
-            // v2), (v0, v2, v3). Third: (v0, v1, v2), (v0, v3, v1).
-            let third = s.m.select(b, corner[0], fourth, p2);
-            let fifth = s.m.select(b, corner[1], p2, fourth);
-            let sixth = s.m.select(b, corner[0], p2, p1);
-            let sixth = s.m.select(b, corner[1], fourth, sixth);
-            out.push([p0, p1, third, p0, fifth, sixth]);
-        }
-        emitted.push(out);
-    }
+    let (zero, one) = (s.m.f32(0), s.m.f32(1f32.to_bits()));
+    let basis = [0, 1, 2].map(|col| {
+        let values = [0, 1, 2].map(|vertex| if vertex == col { one } else { zero });
+        primitive_vertices(&mut s, rectangle_corners.as_deref(), values, true)
+    });
 
     // The rectangle's number: the triangle's, three vertices a rectangle.
     let mut number = None;
@@ -210,35 +291,72 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         number = Some((id, n));
     }
     let stream = s.m.i8(0);
-    for vertex in 0..VERTICES as usize {
+    for vertex in 0..vertices as usize {
         for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
-            };
             for (col, values) in columns.iter().enumerate() {
-                let args = [
-                    s.m.i32(id as u32),
-                    s.m.i32(0),
-                    s.m.i8(col as u8),
-                    values[vertex],
-                ];
-                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+                store(&mut s, id, col as u8, values[vertex]);
             }
         }
         if let Some((id, n)) = number {
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
             s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
         }
+        for &(id, source, column, corner) in &flat {
+            store(&mut s, id, 0, corners[source][column][corner]);
+        }
+        for &id in &weights {
+            for (col, values) in basis.iter().enumerate() {
+                store(&mut s, id, col as u8, values[vertex]);
+            }
+        }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
         // The strip ends after the first triangle.
-        if vertex == 2 {
+        if rectangle && vertex == 2 {
             s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
         }
     }
     s.m.terminate(b, Term::Ret);
     Ok(s.finish())
+}
+
+/// Extends the original triangle's interpolants across the rectangle.
+/// Flat corner values always describe the original three inputs.
+fn primitive_vertices(
+    s: &mut Shader,
+    corner: Option<&[V]>,
+    [p0, p1, p2]: [V; 3],
+    float: bool,
+) -> [V; 6] {
+    let Some(corner) = corner else {
+        return [p0, p1, p2, p0, p1, p2];
+    };
+    let b = s.entry;
+    let mut fourth = p0;
+    if float {
+        for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
+            .into_iter()
+            .enumerate()
+        {
+            let sum = s.m.bin(b, Bin::Add, a, c);
+            let opposite = s.m.bin(b, Bin::Sub, sum, at);
+            fourth = s.m.select(b, corner[k], opposite, fourth);
+        }
+    }
+    let third = s.m.select(b, corner[0], fourth, p2);
+    let fifth = s.m.select(b, corner[1], p2, fourth);
+    let sixth = s.m.select(b, corner[0], p2, p1);
+    let sixth = s.m.select(b, corner[1], fourth, sixth);
+    [p0, p1, third, p0, fifth, sixth]
+}
+
+fn store(s: &mut Shader, id: usize, col: u8, v: V) {
+    let name = if s.outputs[id].comp == 9 {
+        "storeOutput.f32"
+    } else {
+        "storeOutput.i32"
+    };
+    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), v];
+    s.op(s.entry, name, Attr::NoUnwind, s.t.void, 5, &args);
 }
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
@@ -248,12 +366,7 @@ fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
     } else {
         ("loadInput.i32", s.t.i32)
     };
-    let args = [
-        s.m.i32(id as u32),
-        s.m.i32(0),
-        s.m.i8(col),
-        s.m.i32(vertex),
-    ];
+    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
     let entry = s.entry;
     s.op(entry, name, Attr::ReadNone, ty, 4, &args)
 }
@@ -479,7 +592,10 @@ mod tests {
             }
             let half = draw(None);
             let missing = half.iter().zip(&whole).filter(|(a, b)| a != b).count();
-            assert!(missing >= 24, "{name}: only {missing} texels need the stage");
+            assert!(
+                missing >= 24,
+                "{name}: only {missing} texels need the stage"
+            );
         }
     }
 }

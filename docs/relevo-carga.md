@@ -1,5 +1,7 @@
 # Relevo de Ephemeral · carga del juego
 
+Para reproducir la configuración actual y comparar con la escena 3D, sigue el [primer arranque](primer-arranque.md). Este relevo conserva los bloqueos y las pruebas de las primeras corridas.
+
 ## Estado al 2 de diciembre de 2026
 
 Ephemeral arranca el juego con su propio ejecutable Rust bajo Wine y VKD3D-Proton en una RX 5500M. **El bloqueo `0x80000003` en `game_scarlett_master.exe+0x3e42541` está resuelto.** La corrida de 120 s (`local/runs/20261202-220909-Y18Y96`) termina por límite de tiempo (rc=124), sin excepciones. La captura `frame-512.png` muestra la ilustración de carga, así que el juego todavía no entra al mundo.
@@ -69,15 +71,7 @@ Cada línea `title path` indica la ruta del título y la del host. Revisar que l
 
 ## Compilar para Windows desde Linux
 
-No hay `link.exe`. Con el SDK de xwin en `~/.local/share/xwin-sdk`:
-
-```bash
-S=$HOME/.local/share/xwin-sdk
-export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link
-export LIB="$S/VC/Tools/MSVC/14.44.17.14/lib/x64;$S/Windows Kits/10/Lib/10.0.26100/um/x64;$S/Windows Kits/10/Lib/10.0.26100/ucrt/x64"
-cargo build --release --locked --target x86_64-pc-windows-msvc
-cp target/x86_64-pc-windows-msvc/release/Ephemeral.exe /tmp/ephemeral-menu-YUx1iQ/
-```
+La [guía de arranque para Linux](primer-arranque.md#linux-con-wine) tiene el comando de compilación cruzada con xwin y LLVM y la instalación del ejecutable en una sesión.
 
 Los tests del crate `hle` no compilan en Linux (el crate gpu es de Windows). Compilar con `cargo test --release --target x86_64-pc-windows-msvc -p ephemeral-hle --lib --no-run` y ejecutar el `.exe` resultante con `wine <exe> files::`. Esa medición pasó por Wine.
 

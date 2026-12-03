@@ -30,3 +30,56 @@ La ruta RDNA1 de GTA-67 en `37d07b8` combina `mesh_as_compute` en el traductor, 
 Se adaptó la ruta de GTA-67 `37d07b8` para adaptadores sin mesh nativo. La referencia implementa la bajada en `crates/victory-shader/src/emit/lower.rs` y `mesh_vs.rs`; los pipelines y la ejecución están en `crates/victory-gpu/src/pipeline/host.rs`, `draw.rs` e `indirect.rs`. Ephemeral conserva los dos UAV de vértices e índices y asigna sus buffers por lista. El conversor GPU consume los argumentos indirectos y respeta el buffer de conteo y la capacidad de los buffers auxiliares.
 
 La prueba sintética traduce un mesh de triángulo y verifica por readback los 256 píxeles del render target bajo Wine y VKD3D-Proton en la Radeon RX 5500M. La integración cubre geometría triangular con atributos por vértice. Otra prueba en la RX 5500M comprueba que el conversor indirecto recorta los grupos a la capacidad y deja sin trabajo los registros fuera del conteo. Falta medir el rendimiento con los pipelines del título y verificar las variantes que requieren etapas de amplificación o atributos por primitiva.
+
+## Recuperación de los hilos de pipelines
+
+VIctory-xmem `241c79e` documenta unos 44 FPS a 1080p en Linux con Wine 11.22 y una RX 9070 XT, en perfil Series X y con RT apagado. Esa medición usa RADV parcheado, cambios en Wine y VKD3D-Proton y precalentamiento de pipelines. El resultado no se ha reproducido en Ephemeral ni corresponde a la RX 5500M.
+
+En `crates/victory-gpu/src/pipeline/make.rs`, VIctory-xmem saca del estado pendiente el PSO cuyo compilador falla y reemplaza el hilo. Ephemeral adapta esa recuperación observando los handles de hilos de Windows. Si un hilo termina durante la compilación, publica el fallo de ese PSO, despierta a los consumidores y lanza un reemplazo con el mismo rol. El registro incluye la clave y los shaders que estaban activos. Se conservan el backend, los controladores del sistema y el watchdog del juego. La recuperación cubre hilos terminados. Una llamada al driver que sigue viva y bloqueada requiere otro diagnóstico.
+
+La comparación local `run 20261202-235140-rUY9iI` (64 MiB) y `run 20261202-235414-zds7Ad` (`EPHEMERAL_PIPELINE_STACK_MIB=8`) registró los mismos 18 shaders compute fallidos y 18 hilos reemplazados en cada corrida. El valor por defecto sigue en 64 MiB. En `run 20261202-235531-hPL1fZ` los 18 shaders ya habían producido y registrado su DXIL antes de que terminaran los hilos. La caída queda acotada a la etapa posterior de creación del PSO en el host. La recuperación mantiene la cola en marcha y el log conserva cada clave fallida para reproducirla por separado.
+
+## Comparación de compilación en AMD
+
+- **jaxe** (`a60ac13`) reemplaza el hilo bloqueado tras capturar ciertas violaciones de acceso del compilador de AMD. **foxhound** (`95a0f12`) añade un diario opcional que identifica pipelines activos durante la caída de un proceso y puede omitirlos en el arranque siguiente.
+- **VIctory-Belobug-AMD** (`f962387`) evita fusionar consultas de tamaño en DXIL. El cambio recuperó 29 pipelines compute en una RX 9070 con el compilador D3D12 de AMD para Windows.
+- **ReVIctoryRe** (`281edb0`) y **Darner** (`28ef3dd`) usan un handle separado para consultar el tamaño del búfer en los casos que hacen fallar al compilador de AMD. ReVIctoryRe (`c556472`) también recuperó tres pipelines de RDNA4 leyendo el tamaño de las vistas raw de una tabla del host. Darner documenta opciones para Radeon y una optimización de memoria bajo Proton. Esos cambios no acreditan una corrida completa en la RX 5500M.
+
+En la RX 5500M con Wine y VKD3D-Proton, probamos por separado la regla de Belobug (`20261203-000122-Dm3g7U`) y el handle de Darner para consultas de tamaño de búfer (`20261203-000317-BHe4i6`). Ambas corridas registraron desbordamiento de pila durante la creación de los mismos 18 pipelines compute de la corrida base `20261202-235531-hPL1fZ`. Se retiraron ambos cambios del traductor. Con el traductor restaurado y 128 MiB de pila por hilo (`20261203-000452-K5oHpe`), el conjunto de fallos volvió a ser idéntico. La tabla de tamaños es una hipótesis para casos que realmente consulten el tamaño de una vista raw.
+
+### Verificación de los 18 PSO en la RX 5500M
+
+El registro local de pipelines identifica los 18 como variantes compute de `CS_RTShadowTrace32*` o `CS_RTDistantShadowTrace*`. RAZDA4A-XEN conserva un caso de prueba de control de flujo desviado para una de esas variantes en `crates/victory-shader/src/emit/wave64_tests.rs` (`a62a2c3`). Ephemeral ya tiene esa cobertura. La reproducción aislada del PSO `17829ac71aab4e8d` falló en una llamada recursiva en `d3d12core.dll` de VKD3D-Proton (`30b0eb9bc12dc9f`), con la escritura del prólogo en la página de guarda. Las corridas `20261203-001233-Gty8Zk` con `EPHEMERAL_RT_MISS=1` y `20261203-001330-Weog9H` con `EPHEMERAL_SHADER_OPT=0` reprodujeron los mismos 18 fallos.
+
+El par `d3d12.dll` y `d3d12core.dll` de GE-Proton 11-16 (`020fc9441762f67+`) creó el PSO aislado y los **18/18** en la corrida `20261203-001837-Gq8viE`. La prueba conservó el mismo ejecutable de Ephemeral, Wine, RADV 26.3.1, los pases DXIL habituales y una pila de 64 MiB. Alcanzó el límite de 75 s sin desbordamientos ni reemplazos de hilos. Esto verifica creación de PSO. La ejecución sostenida y la imagen de esos pases requieren una prueba de juego por separado.
+
+Para repetir en este equipo, la sesión preparada vive en el directorio ignorado `local/amd-ge-live`. El lanzador carga de allí el ejecutable y el par de DLL de GE-Proton.
+
+```sh
+EPHEMERAL_SESSION="$PWD/local/amd-ge-live" \
+EPHEMERAL_TTPF_OVERLAY="$HOME/.cache/gaby-live-runs/run25-1080p-1h/overlay" \
+EPHEMERAL_PIPELINE_COMPUTE_WAIT=0 \
+PLAY_TIMEOUT=75s ./local/play.sh
+```
+
+### Baricéntricas para adaptadores sin soporte nativo
+
+La consulta `D3D12_OPTIONS3.BarycentricsSupported` selecciona la ruta del host. En la ruta emulada, el geometry shader entrega las bases de cada modo de interpolación y copia los atributos originales de las tres esquinas como interpolantes planos. El pixel shader reconstruye las mismas operaciones sobre I/J y los atributos. La ruta cubre triángulos, el rasterizador del fallback mesh y los rectángulos que Ephemeral expande. Un shader que depende de este enlace requiere que el pipeline lleve el geometry shader.
+
+Contrato local en `~/xbox/tools/tools-console/shadercompiler/dxc-xbox-intrinsics.md` (interpolación manual y lectura de las esquinas) y `~/xbox/gc/reference/graphics/d3d12/structs/d3d12_feature_data_d3d12_options3_public.md` (capacidad del adaptador). Se adaptaron los pesos y las copias planas de RAZDA4A-XEN `bc4fa38` y `a62a2c3`, en `crates/victory-shader/src/emit/{lower,rect,bary_gs}.rs`. La ruta de pesos proviene a su vez de Ajamix/victory-rdna1 `f511bead4219`. El código integrado conserva la licencia GPL-3.0-or-later.
+
+La corrida expuso 34 shaders con demasiadas copias de esquinas para la firma de 32 registros. La revisión `c32e4af` de RAZDA4A-XEN, en `crates/victory-shader/src/io.rs`, evita propagar mitades de interpolación que una escritura completa reemplaza bajo el mismo EXEC. Las lecturas reales y los cambios de EXEC conservan el valor previo. Ephemeral empaqueta los componentes planos que se leen y, al agotar los registros, elimina las entradas genéricas que el código ya no usa antes de volver a asignar los registros. La repetición offline del traductor aceptó los 34 shaders capturados.
+
+La prueba sintética lee el resultado de cada píxel de un triángulo y de un rectángulo expandido. En la RX 5500M, Wine y VKD3D-Proton ejecutaron ambos casos mediante el geometry shader. En la corrida `local/runs/20261203-110848-jh0N5K`, Ephemeral creó 218 pipelines con el fallback, entre ellos el par mesh/pixel que antes se rechazaba. El arranque llegó a 28–30 FPS y 8–10 dibujos por fotograma antes de que el vigilante térmico detuviera la prueba a los 66 s con la CPU a 85 °C.
+
+La verificación final reprodujo en la misma RX 5500M un pipeline capturado por cada uno de los 34 shaders que agotaban la firma, más el par mesh/pixel original. La GPU aceptó los 35 pipelines. El geometry shader conserva las filas y columnas del pixel shader en su firma de salida. VKD3D-Proton comprueba esas ubicaciones incluso cuando los nombres coinciden.
+
+### Direcciones de vistas elegidas por índice
+
+La corrida `local/runs/20261203-112637-XRzG64` llegó al límite de 300 s y mostró cuatro rechazos compute que remontan a la lectura de un descriptor como dato. En los ejemplos capturados, el código carga un descriptor de cuatro dwords, enmascara la parte alta y desplaza la dirección ocho bits. El shader debe recuperar los dos dwords de la dirección del título a partir del índice de la vista, con cero para una entrada nula y sin inventar valores para los campos restantes.
+
+Se adapta el almacenamiento junto a las zancadas de VIctory-xmem `842767a` en `crates/victory-gpu/src/descriptor/host.rs` y `crates/victory-shader/src/emit/lower.rs`. La comprobación del patrón de acceso viene de Darner `8a7ff4c`, `crates/darner-shader/src/emit/descriptor_data.rs`. El código integrado conserva GPL-3.0-or-later.
+
+En la RX 5500M con Wine y VKD3D-Proton se crearon los cuatro pipelines compute afectados y los 35 pipelines del control de baricéntricas. La prueba sintética comprueba la entrada alineada, un acceso que empieza dentro de un descriptor y un uso de los bits por encima de la dirección.
+
+La corrida `local/runs/20261203-113947-BhPZaB` usó la base `65a41c1` con estos cambios locales y tres workers de compilación. Creó los cuatro pipelines en vivo. Al comenzar la escena 3D registró 6,7–7,5 FPS y 1.844–2.007 dibujos por fotograma. Terminó por el límite de 155 s con máximas de 83,875 °C en CPU y 43 °C en GPU. Persistieron las omisiones por pipelines en compilación y el aviso de escrituras perdidas en texturas UAV.

@@ -39,6 +39,11 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn unlimited() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("EPHEMERAL_UNLIMITED_FPS"))
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -53,7 +58,7 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    tracing::info!(?interval, unlimited = unlimited(), "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -131,8 +136,25 @@ pub(crate) extern "system" fn wait(
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
+    wait_for_frame(kind, timeout_ms, flags, token, unlimited())
+}
+
+fn wait_for_frame(
+    kind: u32,
+    timeout_ms: u32,
+    flags: u32,
+    token: *mut u64,
+    unlimited: bool,
+) -> HRESULT {
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait) = next_tick(kind);
+    let (mut tick, mut wait) = if unlimited {
+        (
+            last(kind).fetch_add(1, Ordering::Relaxed) + 1,
+            Duration::ZERO,
+        )
+    } else {
+        next_tick(kind)
+    };
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
@@ -141,7 +163,9 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     // `EPHEMERAL_LATE_WAITS=1` sleeps to the next tick, as before.
     static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("EPHEMERAL_LATE_WAITS").is_some_and(|v| v == "1"))
+    if !unlimited
+        && !*SLEEP
+            .get_or_init(|| std::env::var_os("EPHEMERAL_LATE_WAITS").is_some_and(|v| v == "1"))
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -153,8 +177,12 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        if !unlimited {
+            last(kind).fetch_max(tick, Ordering::Relaxed);
+        }
         S_OK
     };
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -210,23 +238,20 @@ mod tests {
         let null = std::ptr::null();
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;
-        assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
+        assert_eq!(wait_for_frame(0, 1_000, 0, &mut first, false), S_OK);
         let before = Instant::now();
         let mut second = 0;
-        assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut second), S_OK);
+        assert_eq!(wait_for_frame(0, 1_000, 0, &mut second, false), S_OK);
         assert!(second > first);
         // At the tick, not at the time-out (a busy PC may wake it late).
         assert!(before.elapsed() <= Duration::from_millis(500));
-        assert_eq!(wait(null, 0, 0, std::ptr::null(), 0, &mut second), TIMEOUT);
+        assert_eq!(wait_for_frame(0, 0, 0, &mut second, false), TIMEOUT);
         // Tokens count frames, a frame started early on a time-out too.
         let mut early = 0;
         let flags = TOKEN_ON_TIMEOUT;
-        assert_eq!(
-            wait(null, 0, 0, std::ptr::null(), flags, &mut early),
-            TIMEOUT
-        );
+        assert_eq!(wait_for_frame(0, 0, flags, &mut early, false), TIMEOUT);
         let mut next = 0;
-        assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut next), S_OK);
+        assert_eq!(wait_for_frame(0, 1_000, 0, &mut next, false), S_OK);
         assert!(early == second + 1 && next == early + 1);
         assert!(LAST[0].load(Ordering::Relaxed) >= 2);
 
@@ -241,11 +266,8 @@ mod tests {
         let mut four = || -> Vec<u64> {
             (0..4)
                 .map(|_| {
-                    let _ = wait(null, 0, 0, std::ptr::null(), TOKEN_ON_TIMEOUT, &mut token);
-                    assert_eq!(
-                        wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token),
-                        S_OK
-                    );
+                    let _ = wait_for_frame(0, 0, TOKEN_ON_TIMEOUT, &mut token, false);
+                    assert_eq!(wait_for_frame(FLIP, u32::MAX, 0, &mut token, false), S_OK);
                     LAST[2].load(Ordering::Relaxed)
                 })
                 .collect()
@@ -261,5 +283,13 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+
+        let frame = current();
+        let previous_flip = last(FLIP).load(Ordering::Relaxed);
+        assert_eq!(wait_for_frame(ORIGIN, 0, 0, &mut token, true), S_OK);
+        assert_eq!(token, frame + 1);
+        assert_eq!(wait_for_frame(FLIP, 0, 0, &mut token, true), S_OK);
+        assert_eq!(token, frame + 1);
+        assert_eq!(last(FLIP).load(Ordering::Relaxed), previous_flip + 1);
     }
 }

@@ -1269,9 +1269,35 @@ pub fn with_pixel_mask<T>(f: impl FnOnce() -> T) -> T {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// what it writes for the console's own hardware, and native barycentrics.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(host_barycentrics()),
+    ]
+}
+
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Selects native pixel barycentrics or the geometry-stage fallback.
+pub fn set_host_barycentrics(native: bool) {
+    HOST_BARYCENTRICS.store(native, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(native) = TEST_BARYCENTRICS.get() {
+        return native;
+    }
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2622,6 +2648,9 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if self.s.pixel && self.s.inputs.iter().any(|e| e.row == Some(32)) {
+            self.compact_barycentric_inputs().map_err(Stop::Fail)?;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2651,6 +2680,42 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// Lowering gives overflow inputs a temporary row. Its finished code
+    /// tells us which declarations actually have to occupy signature space.
+    fn compact_barycentric_inputs(&mut self) -> Result<(), ShaderError> {
+        use super::bary_gs::{WEIGHTS, corner_slot, free_row, synthetic};
+        self.s.m.optimise(super::bitcode::opt::DEAD);
+        let used = self.s.m.used_pixel_inputs(self.s.inputs.len());
+        let mut remap = vec![None; used.len()];
+        let inputs = std::mem::take(&mut self.s.inputs);
+        for (id, e) in inputs.iter().enumerate() {
+            if !synthetic(e) && (used[id] || e.kind != 0) {
+                remap[id] = Some(self.s.inputs.len() as u32);
+                self.s.inputs.push(e.clone());
+            }
+        }
+        for (id, mut e) in inputs.into_iter().enumerate() {
+            if !used[id] || !synthetic(&e) {
+                continue;
+            }
+            let slot = if e.name == WEIGHTS {
+                free_row(&self.s.inputs, e.row).map(|row| (row, 0))
+            } else {
+                corner_slot(&self.s.inputs, e.comp)
+            };
+            let (row, col) = slot.ok_or(ShaderError::Unsupported {
+                offset: 0,
+                what: "the pixel signature exceeds 32 registers after barycentric packing",
+            })?;
+            e.row = Some(row);
+            e.col = col;
+            remap[id] = Some(self.s.inputs.len() as u32);
+            self.s.inputs.push(e);
+        }
+        self.s.m.remap_pixel_inputs(&remap);
+        Ok(())
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -2996,26 +3061,25 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
-        // One element per interpolation mode (the console's own, if its
-        // signature declares one): DXIL allows two.
-        let bary = |e: &SigElement| e.kind == 28;
+        // Native DXIL allows two system values. The fallback uses one ordinary
+        // interpolant for each mode that the program reads.
+        let native = host_barycentrics();
+        let is_weight = |e: &SigElement| e.kind == 28 || e.name == super::bary_gs::WEIGHTS;
         let id = match self
             .s
             .inputs
             .iter()
-            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
+            .position(|e| is_weight(e) && (e.interp == mode || e.usage == 0))
         {
             Some(id) => id,
             None => {
-                let index = self.s.inputs.iter().filter(|e| bary(e)).count() as u32;
-                if index >= 2 {
+                let semantic_index = self.s.inputs.iter().filter(|e| is_weight(e)).count() as u32;
+                if native && semantic_index >= 2 {
                     return Val::Missing("barycentrics of a third interpolation mode");
                 }
-                // A system value the validator wants unpacked (packing
-                // location -1), like other non-packed system values.
                 self.s.inputs.push(SigElement {
                     name: "SV_Barycentrics".into(),
-                    index,
+                    index: semantic_index,
                     kind: 28,
                     comp: 9,
                     interp: mode,
@@ -3028,13 +3092,26 @@ impl<'a> Lower<'a> {
                 self.s.inputs.len() - 1
             }
         };
-        let e = &mut self.s.inputs[id];
+        let e = &self.s.inputs[id];
         if e.col != 0 || e.cols < 3 {
             return Val::Missing("a console barycentrics element without i and j");
         }
-        e.row = None;
+        if !native && e.kind == 28 {
+            let row = super::bary_gs::free_row(&self.s.inputs, None).unwrap_or(32);
+            let e = &mut self.s.inputs[id];
+            e.name = super::bary_gs::WEIGHTS.into();
+            e.index = u32::from(mode);
+            e.half = false;
+            e.kind = 0;
+            e.comp = 9;
+            e.row = Some(row);
+        }
+        let e = &mut self.s.inputs[id];
         e.interp = mode;
-        self.s.flags |= flags::BARYCENTRICS;
+        if native {
+            e.row = None;
+            self.s.flags |= flags::BARYCENTRICS;
+        }
         self.load_any_input(id, index + 1)
     }
 
@@ -3325,6 +3402,89 @@ impl<'a> Lower<'a> {
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
         let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
         Some((lo, hi))
+    }
+
+    // Address-use checks adapted from Darner 8a7ff4c (GPL-3.0-or-later).
+    /// The offset is a whole number of 32-byte resource-heap entries.
+    fn whole_heap_entry(&self, site: Site) -> bool {
+        let Some(a) = self.scalar.get(&site) else { return false };
+        if !self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap)
+            || !a.offset.is_multiple_of(32)
+        {
+            return false;
+        }
+        [a.dynamic, a.dynamic2].into_iter().flatten().all(|index| {
+            let Some(&block) = self.def_block.get(&index) else { return false };
+            self.x.p.blocks[block].insts.iter().any(|i| {
+                let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &i.fields else {
+                    return false;
+                };
+                i.name() == "s_lshl_b32" && i.write(Reg::S(*code)) == Some(index)
+                    && matches!(src.get(1), Some(Operand::Const(133..=159) | Operand::Literal(5..=31)))
+            })
+        })
+    }
+
+    /// A structure walk takes the first two descriptor words as an address
+    /// in 256-byte units. Every use of the high word must discard the stride
+    /// and flags above bit 15. The remaining words have no host value here.
+    fn reads_heap_address(&self, inst: &Inst, site: Site, code: u8) -> bool {
+        if !self.whole_heap_entry(site) {
+            return false;
+        }
+        let (Some(low), Some(high)) = (inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
+            return false;
+        };
+        let payload = [inst.write(Reg::S(code + 2)), inst.write(Reg::S(code + 3))];
+        let mut masked = Vec::new();
+        for b in &self.x.p.blocks {
+            if b.phis.iter().any(|p| p.args.iter().any(|v| *v == high || payload.contains(&Some(*v)))) {
+                return false;
+            }
+            for i in &b.insts {
+                if i.reads.iter().any(|r| payload.contains(&Some(r.1))) {
+                    return false;
+                }
+                if !i.reads.iter().any(|r| r.1 == high) {
+                    continue;
+                }
+                let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &i.fields else {
+                    return false;
+                };
+                if i.name() != "s_and_b32" || !src.iter().any(|op| matches!(op, Operand::Literal(0..=0xffff))) {
+                    return false;
+                }
+                if src.contains(&Operand::Literal(0xffff)) {
+                    masked.extend(i.write(Reg::S(*code)));
+                }
+            }
+        }
+        if masked.is_empty() {
+            return false;
+        }
+        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            let Fields::Sop { src, .. } = &i.fields else { return false };
+            let [Operand::Scalar { code, .. }, Operand::Const(136) | Operand::Literal(8)] = src.as_slice() else {
+                return false;
+            };
+            i.name() == "s_lshr_b64" && i.read(Reg::S(*code)) == Some(low)
+                && i.read(Reg::S(*code + 1)).is_some_and(|v| masked.contains(&v))
+        })
+    }
+
+    fn heap_view_address(&mut self, site: Site) -> Result<(V, V), Why> {
+        use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES};
+        let slot = self.heap_index(site, 0, false)?;
+        let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+        let slot = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[slot, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let three = self.s.m.i32(3);
+        let byte = self.s.m.bin(self.cur, Bin::Shl, slot, three);
+        let base = self.s.m.i32(VIEW_ADDRESSES);
+        let byte = self.s.m.bin(self.cur, Bin::Add, byte, base);
+        let h = self.s.root_srv_handle(SLOT_STRIDES);
+        let words = self.raw_dwords(h, byte, 2);
+        Ok((words[0], words[1]))
     }
 
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
@@ -6850,9 +7010,14 @@ impl<'a> Lower<'a> {
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
-            if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
-            {
+            let address_words = if count == 4 && self.reads_heap_address(inst, site, code) {
+                Some(self.heap_view_address(site)?)
+            } else if count <= 4 {
+                self.view_address(site)
+            } else {
+                None
+            };
+            if let Some((lo, hi)) = address_words {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     match k {
@@ -11085,12 +11250,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -11103,7 +11268,14 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if !host_barycentrics() {
+            let corner = super::bary_gs::corner_input(&mut self.s.inputs, id, col, k)?;
+            let Val::I32(bits) = self.load_any_input(corner, 0) else {
+                return Err("cannot load a triangle corner input");
+            };
+            return Ok(self.as_float(bits));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -11128,11 +11300,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -13684,6 +13856,28 @@ mod tests {
             0,
             "dynamic v_perm_b32 must not require INT64"
         );
+    }
+
+    #[test]
+    fn a_heap_descriptor_can_supply_a_shifted_title_address() {
+        let mut words = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xF408_0200, 0xFA00_0020, // s_load_dwordx4 s[8:11], s[0:1], 32
+            0x8709_FF09, 0x0000_FFFF, // s_and_b32 s9, s9, 0xffff
+            0x908C_8808, // s_lshr_b64 s[12:13], s[8:9], 8
+            0x7E02_020C, // v_mov_b32 v1, s12
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ];
+        let layout = || vec![root(RootType::ResourceHeap, 0, 0)];
+        let shader = lower_with(&words, layout(), vec![]).unwrap();
+        assert!(shader.root_srvs.contains(&super::super::shader::SLOT_STRIDES));
+
+        words[2] = 0xFA00_0024; // Starts inside a descriptor.
+        assert!(lower_with(&words, layout(), vec![]).is_err());
+        words[2] = 0xFA00_0020;
+        words[4] = 0x0001_FFFF; // Reads a flag above the address.
+        assert!(lower_with(&words, layout(), vec![]).is_err());
     }
 
     #[test]

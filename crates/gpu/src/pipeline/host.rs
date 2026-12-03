@@ -572,9 +572,17 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if let Some(mesh) = mesh
-            && !host()?.mesh_shaders()
-        {
+        let host = host()?;
+        let pixel = find("pixel");
+        let needs_barycentrics =
+            if !ephemeral_shader::emit::host_barycentrics() && let Some(pixel) = pixel {
+                ephemeral_shader::emit::needs_barycentric_gs(&pixel.translated()?.host.dxil)
+                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature refused"))
+                    .ok()?
+            } else {
+                false
+            };
+        if let Some(mesh) = mesh && (!host.mesh_shaders() || needs_barycentrics) {
             let (compute, vertex, layout) = mesh.mesh_fallback()?;
             let compute = Self::new(std::slice::from_ref(compute), None)?;
             let mut shaders = vec![vertex.clone()];
@@ -594,8 +602,6 @@ impl HostPipeline {
         for (s, _) in &stages {
             s.translated()?;
         }
-        let host = host()?;
-
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size.
         // Older runtimes may not recognize OPTIONS19; that means no support.
@@ -848,21 +854,41 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match ephemeral_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
+        let vs = &stages[0].0.translated()?.host.dxil;
+        let ps = pixel
+            .and_then(|s| s.translated())
+            .map(|t| t.host.dxil.as_slice());
+        let mut rects = g.topology.0 == RECTANGLES;
+        let geometry = if rects {
+            match ephemeral_shader::emit::rect_list_gs(vs, ps) {
+                Ok(gs) => Some(gs),
+                Err(error) => {
+                    tracing::warn!(%error, ?shaders, "no rectangle geometry stage");
+                    if needs_barycentrics {
+                        return None;
+                    }
+                    rects = false;
+                    None
+                }
             }
-        }
+        } else if needs_barycentrics {
+            if g.topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && g.topology.0 != QUADS {
+                return refuse("barycentric fallback requires triangle rasterization", shaders);
+            }
+            Some(
+                ephemeral_shader::emit::barycentric_gs(vs, ps?)
+                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "triangle barycentric stage refused"))
+                    .ok()??,
+            )
+        } else {
+            None
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: geometry.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -893,7 +919,11 @@ impl HostPipeline {
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                if needs_barycentrics {
+                    "graphics barycentric geometry"
+                } else {
+                    "graphics rectangles"
+                },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -917,13 +947,13 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        let mut made = make(&desc, &name(geometry.as_ref()));
+        if made.is_err() && rects && !needs_barycentrics {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
-            rect_gs = None;
+            rects = false;
             made = make(&desc, &name(None));
         }
         let pso = match made {
@@ -934,7 +964,11 @@ impl HostPipeline {
                 return None;
             }
         };
-        tracing::info!(?shaders, "host pipeline");
+        tracing::info!(
+            ?shaders,
+            barycentric_gs = needs_barycentrics,
+            "host pipeline"
+        );
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,
@@ -956,7 +990,7 @@ impl HostPipeline {
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
-            rects: rect_gs.is_some(),
+            rects,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

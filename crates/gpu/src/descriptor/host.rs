@@ -1746,14 +1746,14 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(ephemeral_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                let bytes = u64::from(ephemeral_shader::emit::SLOT_STRIDES_BYTES);
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);
                     buffer.GetGPUVirtualAddress()
                 };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
+                crate::host::name(&buffer, || "element strides and title addresses by view heap slot".to_owned());
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
@@ -3000,9 +3000,14 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < ephemeral_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
+            let address = view.and_then(view_address).unwrap_or(0);
+            // The address table follows the strides (VIctory-xmem 842767a).
+            // SAFETY: both entries are inside the aligned upload mapping.
+            unsafe {
+                (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind);
+                let addresses = (*data + ephemeral_shader::emit::VIEW_ADDRESSES as usize) as *mut u64;
+                addresses.add(index as usize).write_volatile(address);
+            }
         }
         let was = if stride.is_some() {
             self.buffers.put(index);

@@ -80,6 +80,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod bary_gs;
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
@@ -122,11 +123,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask};
-pub use rect::rect_list_gs;
+pub use lower::{
+    host_barycentrics, host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna,
+    with_pixel_mask,
+};
+pub use rect::{barycentric_gs, needs_barycentric_gs, rect_list_gs};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -3333,6 +3337,72 @@ mod barycentric_tests {
     }
 
     #[test]
+    fn geometry_fallback_declares_weights_and_flat_corners() {
+        super::lower::TEST_BARYCENTRICS.set(Some(false));
+        let shader = first_half_pixel(true);
+        super::lower::TEST_BARYCENTRICS.set(None);
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0);
+        assert!(inputs.iter().all(|e| e.kind != 28));
+        assert!(super::needs_barycentric_gs(&shader.dxil).unwrap());
+        let mut corners: Vec<_> = inputs
+            .iter()
+            .filter_map(|e| super::bary_gs::corner_source(&e.name).map(|(corner, _, _)| corner))
+            .collect();
+        corners.sort_unstable();
+        assert_eq!(corners, [0, 1, 2]);
+        let locations: Vec<_> = inputs
+            .iter()
+            .filter(|e| super::bary_gs::corner_source(&e.name).is_some())
+            .map(|e| (e.row, e.col, e.cols))
+            .collect();
+        assert!(locations.iter().all(|&(row, _, width)| row == locations[0].0 && width == 1));
+        assert_eq!(locations.iter().map(|&(_, col, _)| col).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(
+            inputs.iter().filter(|e| e.name == super::bary_gs::WEIGHTS).count(),
+            1
+        );
+        validate(&shader);
+    }
+
+    #[test]
+    fn geometry_weights_cover_all_six_triangle_interpolation_modes() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        for (bit, mode) in [(0, 6), (1, 2), (2, 3), (4, 7), (5, 4), (6, 5)] {
+            super::lower::TEST_BARYCENTRICS.set(Some(false));
+            let shader = pixel(&words, 1 << bit);
+            super::lower::TEST_BARYCENTRICS.set(None);
+            let shader = shader.unwrap();
+            let (features, inputs) = parts(&shader);
+            assert_eq!(features & 0x2_0000, 0);
+            let weight = inputs
+                .iter()
+                .find(|e| e.name == super::bary_gs::WEIGHTS)
+                .unwrap();
+            assert_eq!(weight.index, mode);
+            validate(&shader);
+        }
+    }
+
+    #[test]
+    fn geometry_fallback_reclaims_unused_pixel_registers() {
+        let mut inputs = vec![element("TEXCOORD", 0, 0)];
+        inputs.extend((1..32).map(|row| element(&format!("UNUSED{row}"), 0, row)));
+        let [e0, e1] = exp_mrt0(2);
+        let words = [0xC808_0000, e0, e1, 0xBF81_0000];
+        super::lower::TEST_BARYCENTRICS.set(Some(false));
+        let shader = pixel_with_inputs(&words, PERSP_CENTER, &inputs);
+        super::lower::TEST_BARYCENTRICS.set(None);
+        let shader = shader.unwrap();
+        let (_, inputs) = parts(&shader);
+        assert!(inputs.iter().all(|e| !e.name.starts_with("UNUSED")));
+        assert!(inputs.iter().all(|e| e.row.is_none_or(|row| row < 32)));
+        assert!(super::needs_barycentric_gs(&shader.dxil).unwrap());
+        validate(&shader);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn first_half_values_render_on_hardware_and_warp() {
         use super::bitcode::{Attr, Term};
@@ -3402,51 +3472,74 @@ mod barycentric_tests {
                     )
                     .unwrap();
             }
-            if !options.BarycentricsSupported.as_bool() {
-                eprintln!("no barycentrics on {backend}; skipped");
-                continue;
-            }
-            for paired in [false, true] {
-                let ps = first_half_pixel(paired);
-                validate(&ps);
-                let (root, pso) = host.pipeline(&vs, &ps).expect("interpolation pipeline");
-                let out = host
-                    .draw(
-                        &root,
-                        &pso,
-                        &Draw {
-                            roots: Vec::new(),
-                            textures: &[],
-                            samplers: &[],
-                            vertices: &vertices,
-                            stride: 32,
-                            size: (8, 8),
-                            mesh_groups: 0,
-                        },
-                    )
-                    .expect("draw partial interpolation");
-                for (n, texel) in out.iter().enumerate() {
-                    let i = (n / 8) as f32 / 16.0 + 0.5 / 16.0;
-                    let j = (n % 8) as f32 / 16.0 + 0.5 / 16.0;
-                    let partial = 2.0 + i * 4.0;
-                    let want = if paired {
-                        partial + 2.0 + i * 4.0 + j * 8.0
-                    } else {
-                        partial
-                    };
-                    for &got in texel {
-                        assert!(
-                            (got - want).abs() < 1e-5,
-                            "{backend} paired={paired} pixel={n}: got {got}, want {want}"
-                        );
-                    }
+            for native in [false, true] {
+                if native && !options.BarycentricsSupported.as_bool() {
+                    continue;
                 }
+                for rectangle in [false, true] {
+                    if rectangle && native {
+                        continue;
+                    }
+                    let mut vertices = vertices;
+                    let mut extent = 16.0;
+                    if rectangle {
+                        vertices[9] = -1.0;
+                        vertices[16] = 1.0;
+                        extent = 8.0;
+                    }
+                    for paired in [false, true] {
+                        super::lower::TEST_BARYCENTRICS.set(Some(native));
+                        let ps = first_half_pixel(paired);
+                        super::lower::TEST_BARYCENTRICS.set(None);
+                        validate(&ps);
+                        let gs = if rectangle {
+                            Some(super::rect_list_gs(&vs.dxil, Some(&ps.dxil)).unwrap())
+                        } else {
+                            super::barycentric_gs(&vs.dxil, &ps.dxil).unwrap()
+                        };
+                        assert_eq!(gs.is_none(), native);
+                        let root = host.root_signature(&vs, &ps).unwrap();
+                        let pso = host.pipeline_with_gs(&root, &vs.dxil, gs.as_deref(), &ps.dxil)
+                            .expect("interpolation pipeline");
+                        let out = host
+                            .draw(
+                                &root,
+                                &pso,
+                                &Draw {
+                                    roots: Vec::new(),
+                                    textures: &[],
+                                    samplers: &[],
+                                    vertices: &vertices,
+                                    stride: 32,
+                                    size: (8, 8),
+                                    mesh_groups: 0,
+                                },
+                            )
+                            .expect("draw partial interpolation");
+                        for (n, texel) in out.iter().enumerate() {
+                            let i = ((n / 8) as f32 + 0.5) / extent;
+                            let j = ((n % 8) as f32 + 0.5) / extent;
+                            let partial = 2.0 + i * 4.0;
+                            let want = if paired {
+                                partial + 2.0 + i * 4.0 + j * 8.0
+                            } else {
+                                partial
+                            };
+                            for &got in texel {
+                                assert!(
+                                    (got - want).abs() < 1e-5,
+                                    "{backend} native={native} rectangle={rectangle} paired={paired} pixel={n}: got {got}, want {want}"
+                                );
+                            }
+                        }
+                    }
+                    eprintln!("partial interpolation renders correctly on {backend} native={native} rectangle={rectangle}");
+                }
+                ran += 1;
             }
-            ran += 1;
-            eprintln!("partial interpolation renders correctly on {backend}");
         }
         if ran == 0 {
-            eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
+            eprintln!("no SM 6.6 host; GPU checks skipped");
         }
     }
 

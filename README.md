@@ -6,6 +6,8 @@ La aplicación se llama **Ephemeral** y su ejecutable es `Ephemeral`. Incluye un
 
 ## Usar
 
+Para una primera corrida, sigue la [guía de arranque en Windows y Linux](docs/primer-arranque.md). Incluye la configuración probada en la RX 5500M, cómo preparar una sesión desde cero y cómo reconocer la transición 3D en el registro.
+
 Compila con Rust estable y Cargo desde la raíz del proyecto.
 
 ```text

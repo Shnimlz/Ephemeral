@@ -475,19 +475,44 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
-    let mut used: std::collections::HashSet<_> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, blk)| {
-            blk.insts
-                .iter()
-                .enumerate()
-                .map(move |(i, inst)| ((b, i), inst))
-        })
-        .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
-        .collect();
+    // Adapted from RAZDA4A-XEN c32e4af (GPL-3.0-or-later). An overwrite
+    // under the same EXEC preserves only lanes the first half never wrote.
+    let mut paired = std::collections::HashMap::new();
+    for (_, interpolation) in &io.interps {
+        if let Interp::Interpolated { first, .. } = interpolation {
+            for &(block, index) in first {
+                let first = &p.blocks[block].insts[index];
+                for &(reg, value) in &first.writes {
+                    if matches!(reg, Reg::V(_)) {
+                        paired.insert(value, (block, first));
+                    }
+                }
+            }
+        }
+    }
+    let mut used = std::collections::HashSet::new();
+    for (block, instructions) in p.blocks.iter().enumerate() {
+        for (index, inst) in instructions.insts.iter().enumerate() {
+            if folded.contains(&(block, index)) {
+                continue;
+            }
+            for &(reg, value) in &inst.reads {
+                if let Some(&(source_block, first)) = paired.get(&value)
+                    && source_block == block
+                    && matches!(inst.name(), "v_interp_p1_f32" | "v_fma_mix_f32")
+                    && inst.write(reg).is_some()
+                    && !crate::ir::operand_reads(p, inst).contains(&reg)
+                    && (0..=u8::from(p.wave64)).all(|half| {
+                        let exec = Reg::S(crate::ir::EXEC + half);
+                        inst.read(exec).is_some() && inst.read(exec) == first.read(exec)
+                    })
+                {
+                    continue;
+                }
+                used.insert(value);
+            }
+        }
+    }
     loop {
         let before = used.len();
         for phi in p.blocks.iter().flat_map(|b| &b.phis) {
@@ -793,6 +818,30 @@ mod tests {
                 .iter()
                 .all(|(_, i)| matches!(i, Interp::Weighted { .. }))
         );
+    }
+
+    #[test]
+    fn paired_half_survives_an_overwrite_only_when_it_can_be_read() {
+        for (changed_exec, reads_destination) in [(false, false), (true, false), (false, true)] {
+            let mut code = vec![
+                0xD742_0002, 0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                0xD75A_0003, 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            ];
+            if changed_exec {
+                code.push(0xBEFE_0404); // s_mov_b64 exec, s[4:5]
+            }
+            let source = if reads_destination { 2 } else { 0 };
+            code.extend([0xC808_0000 | source, S_ENDPGM]);
+            let native = pixel(vec![PsInput { fp16: true, ..TEXCOORD }], 2);
+            let io = raise(&program(&code), &native).unwrap();
+            assert!(
+                io.interps.iter().any(|(_, i)| matches!(i, Interp::Interpolated { .. }))
+            );
+            assert_eq!(
+                io.interps.iter().any(|(site, i)| *site == (0, 0) && matches!(i, Interp::Weighted { .. })),
+                changed_exec || reads_destination,
+            );
+        }
     }
 
     #[test]

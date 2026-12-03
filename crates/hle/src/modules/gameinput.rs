@@ -1185,6 +1185,7 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        last_buttons: [u16; PADS],
     }
 
     impl Source for Host {
@@ -1196,9 +1197,24 @@ mod host {
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                self.last_buttons[slot] = 0;
                 return None;
             }
             self.empty_until[slot] = None;
+            let buttons = state.Gamepad.wButtons;
+            let previous = std::mem::replace(&mut self.last_buttons[slot], buttons);
+            if buttons != previous {
+                let pressed = buttons & !previous;
+                let released = previous & !buttons;
+                tracing::debug!(
+                    slot,
+                    pressed = format_args!("{pressed:#06x}"),
+                    released = format_args!("{released:#06x}"),
+                    menu = pressed & XINPUT_GAMEPAD_START != 0,
+                    view = pressed & XINPUT_GAMEPAD_BACK != 0,
+                    "XInput button change"
+                );
+            }
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`EPHEMERAL_KEYS`) also press the first

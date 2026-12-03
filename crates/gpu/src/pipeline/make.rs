@@ -40,9 +40,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
-    /// Taken by a worker from [`Queue::slow`].
-    was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    compiling: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -80,9 +79,9 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            was_slow: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             made: OnceLock::new(),
+            compiling: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_frame: AtomicU64::new(u64::MAX),
@@ -99,6 +98,17 @@ impl Pending {
     }
 
     fn make(&self) {
+        if self.made.get().is_some() {
+            return;
+        }
+        if self.compiling.swap(true, Ordering::AcqRel) {
+            let (lock, done) = &DONE;
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _wait = done.wait_while(held, |_| self.made.get().is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            return;
+        }
+
         let trace = std::env::var("EPHEMERAL_PIPELINE_TRACE").ok();
         // Serializes the trace's writes: workers otherwise interleave lines.
         static TRACE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -110,12 +120,10 @@ impl Pending {
                 let _ = writeln!(f, "start\t{}\t{}", self.key, shaders.join(","));
             }
         }
-        self.made.get_or_init(|| {
-            let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            made
-        });
+        let began = Instant::now();
+        let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+        self.publish(made);
+        super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
         if let Some(path) = &trace {
             use std::io::Write;
             let _trace = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -123,8 +131,12 @@ impl Pending {
                 let _ = writeln!(f, "end\t{}", self.key);
             }
         }
+    }
+
+    fn publish(&self, made: Option<HostPipeline>) {
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.made.set(made);
         done.notify_all();
     }
 }
@@ -407,6 +419,8 @@ const NOT_QUEUED: u8 = 0;
 const EARLY: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
+const MAKING_EARLY: u8 = 4;
+const MAKING_SLOW: u8 = 5;
 
 /// How many workers may make pipelines at once that are known to take long
 /// and that no draw has asked for: a quarter of them. On a fresh cache (a
@@ -436,6 +450,7 @@ struct Queue {
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
+    early_now: usize,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -446,6 +461,7 @@ impl Queue {
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
+            early_now: 0,
             requested: VecDeque::new(),
         }
     }
@@ -474,25 +490,39 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    fn pop(&mut self, screens_only: bool, slow_limit: usize, textures_first: bool) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
-        let mut p = self.screen.pop_front();
-        if p.is_none() && !screens_only {
-            p = newest(&mut self.requested).or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
-                }
-            }
-        }
-        let p = p?;
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let (p, state) = if let Some(p) = self.screen.pop_front() {
+            (p, MAKING)
+        } else if screens_only {
+            return None;
+        } else if let Some(p) = newest(&mut self.requested) {
+            (p, MAKING)
+        } else if textures_first && self.early_now != 0 {
+            return None;
+        } else if let Some(p) = unclaimed(&mut self.early) {
+            self.early_now += 1;
+            (p, MAKING_EARLY)
+        } else if self.slow_now < slow_limit {
+            let p = unclaimed(&mut self.slow)?;
+            self.early_now += 1;
+            self.slow_now += 1;
+            (p, MAKING_SLOW)
+        } else {
+            return None;
+        };
+        p.queue_state.store(state, Ordering::Relaxed);
         Some(p)
+    }
+
+    fn release_early(&mut self, state: u8) {
+        self.early_now -= 1;
+        if state == MAKING_SLOW {
+            self.slow_now -= 1;
+        }
     }
 }
 
@@ -521,6 +551,23 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+static TEXTURES_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// While textures can be uploaded and have a backlog, limit speculative
+/// compilation to one worker. Requested pipelines always keep priority.
+pub(crate) fn texture_pressure(active: bool) {
+    if TEXTURES_FIRST.load(Ordering::Relaxed) == active {
+        return;
+    }
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if TEXTURES_FIRST.swap(active, Ordering::Relaxed) != active {
+        tracing::info!(active, "texture backlog limits speculative pipelines");
+        if !active {
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -556,7 +603,7 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop(screens_only, slow_limit(), TEXTURES_FIRST.load(Ordering::Relaxed)) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -565,7 +612,17 @@ fn next(screens_only: bool) -> Arc<Pending> {
 
 /// Stack of each pipeline worker: room for the driver's shader compiler,
 /// which runs on it (reserved address space; committed only as used).
-const PIPELINE_STACK: usize = 64 << 20;
+fn pipeline_stack() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let mib = std::env::var("EPHEMERAL_PIPELINE_STACK_MIB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| (2..=128).contains(value))
+            .unwrap_or(64);
+        mib << 20
+    })
+}
 
 /// How many workers make pipelines: `asked` (`EPHEMERAL_PIPELINE_WORKERS`, 1 to
 /// 64), else half the logical processors, 2 to 8. They run below the
@@ -577,60 +634,131 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// A live worker and the queue entry it owns. This lock is never held
+/// when calling the shader translator or the driver's compiler.
+struct Worker {
+    thread: std::thread::JoinHandle<()>,
+    active: Arc<Mutex<Option<Arc<Pending>>>>,
+    screens_only: bool,
+}
+
+fn spawn_worker(slot: usize, screens_only: bool) -> std::io::Result<Worker> {
+    let active = Arc::new(Mutex::new(None));
+    let job = active.clone();
+    let thread = std::thread::Builder::new()
+        .name(format!("ephemeral-pipelines-{slot}"))
+        .stack_size(pipeline_stack())
+        .spawn(move || {
+            let lowest = !screens_only
+                && std::env::var_os("EPHEMERAL_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
+            }
+            loop {
+                let p = next(screens_only);
+                *job.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
+                p.make();
+                job.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if finished(&p) {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        })?;
+    Ok(Worker { thread, active, screens_only })
+}
+
+fn finished(p: &Pending) -> bool {
+    let state = p.queue_state.swap(MAKING, Ordering::Relaxed);
+    if matches!(state, MAKING_EARLY | MAKING_SLOW) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.release_early(state);
+        if state == MAKING_SLOW || TEXTURES_FIRST.load(Ordering::Relaxed) {
+            AVAILABLE.notify_all();
+        }
+    }
+    WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+}
+
+fn worker_ended(worker: &Worker) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: JoinHandle owns a live Windows thread handle, including if
+    // the thread exited through native code without running Rust cleanup.
+    unsafe { WaitForSingleObject(worker.thread.as_raw_handle() as _, 0) == WAIT_OBJECT_0 }
+}
+
+fn recover_worker(worker: &Worker) {
+    let active = worker.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = active {
+        tracing::warn!(key = %p.key, shaders = ?p.shaders, "pipeline worker exited while compiling");
+        p.publish(None);
+        finished(&p);
+    }
+}
+
+fn watch_workers(mut pool: Vec<Worker>, mut slot: usize) {
+    // Bound replacement attempts if a broken compiler keeps killing the pool.
+    let limit = slot + 64;
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let mut index = 0;
+        while index < pool.len() {
+            if !worker_ended(&pool[index]) {
+                index += 1;
+                continue;
+            }
+            let worker = pool.swap_remove(index);
+            recover_worker(&worker);
+            if slot < limit {
+                match spawn_worker(slot, worker.screens_only) {
+                    Ok(worker) => {
+                        pool.push(worker);
+                        tracing::info!(slot, "replaced pipeline worker");
+                    }
+                    Err(error) => tracing::warn!(%error, "could not replace pipeline worker"),
+                }
+                slot += 1;
+            } else {
+                tracing::error!("pipeline worker replacement limit reached");
+            }
+        }
+        if pool.is_empty() {
+            return;
+        }
+    }
+}
+
+/// Starts the workers and watches their native thread handles.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let workers = worker_count(
-            std::env::var("EPHEMERAL_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+            std::env::var("EPHEMERAL_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
-        tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
-        for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("ephemeral-pipelines-{i}"))
-                // The driver compiles pipelines on this thread, recursively:
-                // NVIDIA's compiler (nvgpucomp64) overflowed the default 2 MB
-                // on a world compute program and refused it as out of memory.
-                .stack_size(PIPELINE_STACK)
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`EPHEMERAL_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("EPHEMERAL_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
-            }
+        let total = workers + screens;
+        let pool: Vec<_> = (0..total).filter_map(|slot| {
+            spawn_worker(slot, slot >= workers)
+                .inspect_err(|error| tracing::warn!(%error, "no pipeline worker"))
+                .ok()
+        }).collect();
+        if pool.is_empty() {
+            return false;
         }
-        running
+        tracing::info!(workers, stack_mib = pipeline_stack() >> 20, "pipeline workers");
+        if let Err(error) = std::thread::Builder::new().name("ephemeral-pipeline-watch".into())
+            .spawn(move || watch_workers(pool, total))
+        {
+            tracing::warn!(%error, "could not start pipeline worker monitor");
+        }
+        true
     })
 }
 
@@ -663,6 +791,27 @@ mod tests {
         assert_eq!(worker_count(None, 64), 8);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
+    }
+
+    #[test]
+    fn worker_exit_releases_the_abandoned_pipeline() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.compiling.store(true, Ordering::Relaxed);
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        let worker = Worker {
+            thread: std::thread::spawn(|| {}),
+            active: Arc::new(Mutex::new(Some(p.clone()))),
+            screens_only: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !worker_ended(&worker) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        recover_worker(&worker);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(worker.active.lock().unwrap().is_none());
+        p.make(); // a later caller must return without entering the compiler
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
@@ -706,11 +855,11 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &earlier));
+        assert!(queue.pop(false, 1, false).is_none());
     }
 
     #[test]
@@ -724,16 +873,39 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &long));
+        assert!(queue.pop(false, 1, false).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
-        assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(false, 1).is_none());
-        queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &asked));
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(queue.pop(false, 1, false).is_none());
+        queue.release_early(long.queue_state.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &longer));
+        assert!(queue.pop(false, 1, false).is_none());
+    }
+
+    #[test]
+    fn texture_backlog_limits_early_claims_without_blocking_requested_work() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (first, second, slow, requested) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        for p in [&first, &second] {
+            assert_eq!(queue.push_as(p, EARLY, false), Some(true));
+        }
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &first));
+        assert!(queue.pop(false, 1, true).is_none());
+        assert_eq!(queue.push_as(&requested, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &requested));
+
+        queue.release_early(first.queue_state.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &second));
+        assert!(queue.pop(false, 1, true).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &slow));
+        queue.release_early(slow.queue_state.load(Ordering::Relaxed));
+        queue.release_early(second.queue_state.load(Ordering::Relaxed));
+        assert_eq!((queue.early_now, queue.slow_now), (0, 0));
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -749,9 +921,9 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
-        assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, false).unwrap(), &screen));
+        assert!(queue.pop(true, 1, false).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &world));
     }
 
     #[test]
