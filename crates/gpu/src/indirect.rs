@@ -369,24 +369,38 @@ pub(crate) fn bound(
 // Convert bounded mesh records on the GPU, since preceding shaders can
 // produce both the records and the count.
 const MESH_ARGUMENTS: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer C : register(b0) {
     uint stride; uint records; uint cap; uint vertices;
-    uint has_count; uint count_offset;
+    uint has_count; uint count_offset; uint trace_cap;
 };
 ByteAddressBuffer args : register(t0);
 ByteAddressBuffer count_args : register(t1);
 RWByteAddressBuffer output_args : register(u0);
+RWByteAddressBuffer budget_notes : register(u1);
 [RootSignature(RS)] [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= records) return;
     uint n = records;
     if (has_count) n = min(n, count_args.Load(count_offset));
-    uint x = id.x < n ? min(args.Load(id.x * stride), cap) : 0;
+    uint requested = id.x < n ? args.Load(id.x * stride) : 0;
+    uint x = min(requested, cap);
+    if (trace_cap && requested > x) {
+        uint ignored;
+        budget_notes.InterlockedAdd(20, 1, ignored);
+        budget_notes.InterlockedAdd(24, requested - x, ignored);
+    }
     output_args.Store3(id.x * 32, uint3(x, 1, 1));
     output_args.Store4(id.x * 32 + 16, uint4(x * vertices, 1, 0, 0));
 }
 "#;
+
+pub(crate) fn mesh_cap_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on("EPHEMERAL_MESH_CAP_TRACE")
+    })
+}
 
 pub(crate) fn mesh_arguments(
     list: &HostList,
@@ -407,7 +421,17 @@ pub(crate) fn mesh_arguments(
         .ok()).as_ref()?;
     let output = list.mesh_scratch(true, u64::from(records) * 32)?;
     let count_offset = u32::try_from(count.map_or(0, |(_, offset)| offset)).ok()?;
-    let constants = [stride, records, cap, vertices, u32::from(count.is_some()), count_offset];
+    let trace = mesh_cap_trace();
+    let budget = list.budget()?;
+    let constants = [
+        stride,
+        records,
+        cap,
+        vertices,
+        u32::from(count.is_some()),
+        count_offset,
+        u32::from(trace),
+    ];
     let l = &list.list;
     use crate::host::transition;
     const IA: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -416,11 +440,22 @@ pub(crate) fn mesh_arguments(
     // state by promotion from COMMON and is transitioned before execution.
     unsafe {
         l.ResourceBarrier(&[transition(bounded, IA, SRV)]);
-        record_mesh_arguments(p, l, bounded, count.map_or(bounded, |(buffer, _)| buffer), &output, constants);
+        record_mesh_arguments(
+            p,
+            l,
+            bounded,
+            count.map_or(bounded, |(buffer, _)| buffer),
+            &output,
+            budget,
+            constants,
+        );
         l.ResourceBarrier(&[
             transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, IA),
             transition(bounded, SRV, IA),
         ]);
+        if trace {
+            l.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     Some(output)
 }
@@ -432,16 +467,18 @@ unsafe fn record_mesh_arguments(
     bounded: &ID3D12Resource,
     count_buffer: &ID3D12Resource,
     output: &ID3D12Resource,
-    constants: [u32; 6],
+    budget: u64,
+    constants: [u32; 7],
 ) {
     // SAFETY: the caller supplies a recording list and live buffers.
     unsafe {
         l.SetComputeRootSignature(&p.root);
         l.SetPipelineState(&p.pso);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, bounded.GetGPUVirtualAddress());
         l.SetComputeRootShaderResourceView(2, count_buffer.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, budget);
         l.Dispatch(constants[1].div_ceil(64), 1, 1);
     }
 }
@@ -896,13 +933,24 @@ void main() {
         let (args, arg_data, _) = h.shared_buffer(36);
         let (count, count_data, _) = h.shared_buffer(8);
         let (result, result_data, _) = h.shared_buffer(96);
+        let (_budget, budget_data, budget_gpu) = h.shared_buffer(28);
         // SAFETY: CPU-mapped buffers sized for three input and output records.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 [9_u32, 1, 1, 2, 1, 1, 5, 1, 1].as_ptr(), arg_data.cast(), 9,
             );
             count_data.cast::<u32>().add(1).write(2);
-            record_mesh_arguments(&converter, &h.list, &args, &count, &result, [12, 3, 4, 96, 1, 4]);
+            budget_data.cast::<u32>().add(5).write(0);
+            budget_data.cast::<u32>().add(6).write(0);
+            record_mesh_arguments(
+                &converter,
+                &h.list,
+                &args,
+                &count,
+                &result,
+                budget_gpu,
+                [12, 3, 4, 96, 1, 4, 1],
+            );
         }
         h.submit_and_wait();
         // SAFETY: the fence completed and the mapped result is 96 bytes long.
@@ -913,6 +961,11 @@ void main() {
         assert_eq!(&result[12..16], &[192, 1, 0, 0]);
         assert_eq!(&result[16..19], &[0, 1, 1]);
         assert_eq!(&result[20..24], &[0, 1, 0, 0]);
+        // The active 9-group record loses 5 groups. The inactive record is ignored.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(budget_data.cast::<u32>().add(5), 2) },
+            &[1, 5]
+        );
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {

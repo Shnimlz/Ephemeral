@@ -3915,8 +3915,13 @@ impl State {
         // Match the bounded per-record scratch policy of GTA-67.
         let vertex_stride = u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4;
         let index_stride = u64::from(layout.max_primitives) * 12;
-        let cap = ((1 << 20) / vertex_stride.max(1))
-            .min((256 << 10) / index_stride.max(1))
+        static LARGE_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let large = *LARGE_SCRATCH.get_or_init(|| {
+            cfg!(feature = "diagnostics") && crate::switch::on("EPHEMERAL_MESH_SCRATCH_4X")
+        });
+        let scratch_scale = if large { 4 } else { 1 };
+        let cap = ((scratch_scale << 20) / vertex_stride.max(1))
+            .min(((scratch_scale * 256) << 10) / index_stride.max(1))
             .min(65_535) as u32;
         if cap == 0 {
             return false;
