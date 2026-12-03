@@ -2,7 +2,7 @@
 
 ## Decisiones iniciales
 
-Ephemeral tendrá una CLI propia en Rust. Las acciones de preparación, diagnóstico y ejecución se implementarán como subcomandos. D3D12 nativo en Windows es el primer backend objetivo. VIctory se consulta para entender el flujo del cargador y la interfaz con el juego. La implementación de Ephemeral parte de código nuevo.
+Ephemeral tendrá una CLI propia en Rust. Las acciones de preparación, diagnóstico y ejecución se implementarán como subcomandos. D3D12 nativo en Windows es el primer backend objetivo. VIctory-xmem y victory-low-end son las fuentes de código que se portan bajo GPL-3.0-or-later. Ephemeral mantiene su CLI y sus interfaces. Cada port registra procedencia y cambios en `docs/referencias.md`.
 
 El catálogo local de Gaby reúne metadatos y módulos SPIR-V. En Ephemeral sirve para inventario, identificación y comparación de shaders. D3D12 necesitará bytecode que acepte, como DXIL. La traducción a ese formato es trabajo pendiente.
 
@@ -21,3 +21,11 @@ El catálogo local de Gaby reúne metadatos y módulos SPIR-V. En Ephemeral sirv
 2. Probar una malla pequeña y un dispatch indirecto con resultados comparables entre las rutas que soporte el adaptador.
 3. Enviar una lectura sintética por la ruta de almacenamiento hasta un búfer comprobado por la GPU. Registrar I/O, decodificación y copia.
 4. Medir el primer fotograma confirmado del mundo con el catálogo y los archivos locales del usuario.
+
+## Continuación diagnóstica de un breakpoint
+
+`EPHEMERAL_SKIP_INT3=1 ./local/play.sh` permite continuar una vez tras el
+`int3` de la búsqueda en RVA `0x3e42541`, únicamente para la revisión
+verificada del ejecutable. El runtime registra `int3_skipped` con la clave
+buscada. Se conserva el resultado nulo de la búsqueda y el juego recibe
+los breakpoints posteriores. El modo está desactivado por omisión.

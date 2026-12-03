@@ -3,7 +3,91 @@ name = "ephemeral"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "GPL-3.0-or-later"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[bin]]
+name = "Ephemeral"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+ephemeral-core = { workspace = true, features = ["diagnostics"] }
+ephemeral-hle = { workspace = true, features = ["diagnostics"] }
+ephemeral-loader.workspace = true
+
+windows = { version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_LibraryLoader",
+] }
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Fixtures are standalone crates built on demand by integration tests.
+exclude = ["tests/fixtures"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+ephemeral-core = { path = "crates/core" }
+ephemeral-pe = { path = "crates/pe" }
+ephemeral-loader = { path = "crates/loader" }
+ephemeral-hle = { path = "crates/hle" }
+ephemeral-gpu = { path = "crates/gpu" }
+ephemeral-shader = { path = "crates/shader" }
+ephemeral-formats = { path = "crates/formats" }
+ephemeral-pipeline = { path = "crates/pipeline" }
+ephemeral-game = { path = "crates/game" }
+
+# External crates
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+clap = { version = "4.6.9", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.2"
+object = { version = "0.41.0", default-features = false, features = ["read_core", "pe", "coff", "archive", "std"] }
+windows-sys = "0.61.2"
+windows = "0.62.2"
+windows-core = "0.62.2"
+blake3 = { version = "1.8.7", features = ["pure"] }
+memchr = "2.8.3"
+# SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
+zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+walkdir = "2.5.1"
+tempfile = "3.27.0"
+# Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+opus-pure = "0.2.4"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# This fork: two style lints are let through until the newer code is tidied
+# (tuple-heavy signatures and indexed loops in the translator and GPU side).
+type_complexity = "allow"
+needless_range_loop = "allow"
+chunks_exact_to_as_chunks = "allow"
+sliced_string_as_bytes = "allow"
+collapsible_match = "allow"
+manual_clamp = "allow"
+implicit_saturating_sub = "allow"
+min_max = "allow"
+# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
+# this fork's newer GPU code still lack one.
+undocumented_unsafe_blocks = "allow"
