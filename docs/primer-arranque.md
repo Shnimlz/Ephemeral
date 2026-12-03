@@ -121,7 +121,7 @@ La sonda debe imprimir `Cola D3D12: 4096 bytes copiados y comprobados.` Para seg
 
 ### Comparar con la escena 3D
 
-La prueba de referencia usó el overlay de los tres TTPF del bloque anterior. El [relevo describe el contenido del overlay](relevo-carga.md#siguiente-texturas-de-la-pantalla-de-carga). Un clon limpio puede ejecutar la sonda y hacer una prueba con el paquete base. La llegada al mismo punto con archivos originales y un perfil nuevo sigue por verificar. Ephemeral traduce sus shaders a DXIL durante la ejecución y conserva su caché. El catálogo SPIR-V de Gaby se utiliza solo con los comandos de inspección `catalog`. Ephemeral no incluye los archivos del juego, las tablas BCPack ni el overlay.
+La prueba de referencia usó el overlay de los tres TTPF del bloque anterior. El [relevo describe el contenido del overlay](relevo-carga.md#antecedente-de-las-texturas-de-carga). Un clon limpio puede ejecutar la sonda y hacer una prueba con el paquete base. La llegada al mismo punto con archivos originales y un perfil nuevo sigue por verificar. Ephemeral traduce sus shaders a DXIL durante la ejecución y conserva su caché. El catálogo SPIR-V de Gaby se utiliza solo con los comandos de inspección `catalog`. Ephemeral no incluye los archivos del juego, las tablas BCPack ni el overlay.
 
 En la RX 5500M, `host pixel barycentrics native=false` indica que el adaptador seleccionó el fallback. En una corrida de 155 s, la transición 3D registró **6,7–7,5 FPS** y **1.844–2.007 dibujos por fotograma**. Los 30 FPS habituales corresponden al arranque. Para documentar una reproducción, guarda el registro, la temperatura, el adaptador, la versión de VKD3D, la revisión de Ephemeral y una captura que confirme la fase. Conserva estos archivos fuera de Git.
 
