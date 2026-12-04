@@ -110,7 +110,9 @@ fn split() -> bool {
 #[cfg(windows)]
 pub(crate) fn cuts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("EPHEMERAL_CUT_WAITS").is_none_or(|v| v != "0"))
+    waits()
+        && split()
+        && *ON.get_or_init(|| std::env::var_os("EPHEMERAL_CUT_WAITS").is_none_or(|v| v != "0"))
 }
 
 /// Whether a present runs what queues still hold (on by default: a wait
@@ -372,10 +374,15 @@ pub(crate) fn release_held(all: bool) {
                         // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
                         {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                            let waits = held
+                                .iter()
+                                .take_while(|h| matches!(h, Held::Value(_)))
+                                .count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held[..waits]
+                                    .iter()
+                                    .all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -599,7 +606,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             if !unmet.is_empty() {
                 static SEEN: AtomicU64 = AtomicU64::new(0);
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
+                    tracing::info!(
+                        kind = queue(this).kind,
+                        ?unmet,
+                        "a submission is held for a memory value"
+                    );
                 }
                 lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
                 let mut waiting = lock(&WAITING);
@@ -682,7 +693,8 @@ fn peek<T: Copy>(at: *const T) -> Option<T> {
     let bytes =
         unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
     // SAFETY: every byte was read into; plain data.
-    (!at.is_null() && crate::host::read_into(at.cast(), bytes)).then(|| unsafe { value.assume_init() })
+    (!at.is_null() && crate::host::read_into(at.cast(), bytes))
+        .then(|| unsafe { value.assume_init() })
 }
 
 /// The planes of a present that can be shown, bottom first: each one's
@@ -703,8 +715,12 @@ fn shown(planes: u32, plane_parameters: *const Plane) -> Vec<(This, Option<[u32;
     let Some((first, kind, part)) = (planes > 0).then(|| read(0)).flatten() else {
         return Vec::new();
     };
-    let over = (1..planes.min(4) as usize).filter_map(read).filter(|plane| plane.1 == kind);
-    std::iter::once((first, part)).chain(over.map(|(resource, _, part)| (resource, part))).collect()
+    let over = (1..planes.min(4) as usize)
+        .filter_map(read)
+        .filter(|plane| plane.1 == kind);
+    std::iter::once((first, part))
+        .chain(over.map(|(resource, _, part)| (resource, part)))
+        .collect()
 }
 
 /// Whether a present of several planes goes into the line of the thread of
@@ -721,7 +737,8 @@ fn planes_in_line() -> bool {
 #[cfg(windows)]
 fn state_of(resource: This) -> u32 {
     const COPY_SOURCE: u32 = 0x800;
-    let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+    let state = crate::resource::host_transition(resource, COPY_SOURCE)
+        .map_or(COPY_SOURCE, |(_, before)| before);
     crate::resource::host_transition(resource, state);
     state
 }
@@ -790,11 +807,21 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
             if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::info!(kind = queue(this).kind, now, value, "a queue is told to wait for a fence");
+                tracing::info!(
+                    kind = queue(this).kind,
+                    now,
+                    value,
+                    "a queue is told to wait for a fence"
+                );
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        crate::capture::op(this as usize, || {
+            format!(
+                "WAIT queue kind {} for fence {fence:?} value {value} (now {now})",
+                queue(this).kind
+            )
+        });
         if behind::on() && waits() {
             behind::wait(this, fence, value);
             return S_OK;
@@ -863,7 +890,8 @@ impl Written {
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now =
+                    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
                 as_loaded(now, at as usize, gpu_load())
@@ -893,7 +921,10 @@ impl Written {
 fn gpu_load() -> u64 {
     static LOAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LOAD.get_or_init(|| {
-        let ms = std::env::var("EPHEMERAL_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let ms = std::env::var("EPHEMERAL_GPU_LOAD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         ms * (TIMESTAMP_FREQUENCY / 1000)
     })
 }
@@ -1019,7 +1050,9 @@ extern "system" fn present(
         let shown = shown(planes, plane_parameters);
         // Nothing without the first, as below; a plane after it that has no
         // host texture is left out.
-        let first = shown.first().is_some_and(|&(resource, _)| crate::resource::host_copy(resource).is_some());
+        let first = shown
+            .first()
+            .is_some_and(|&(resource, _)| crate::resource::host_copy(resource).is_some());
         let textures: Vec<behind::Plane> = shown
             .iter()
             .filter(|_| first)
@@ -1027,7 +1060,11 @@ extern "system" fn present(
                 let copy = crate::resource::host_copy(resource)?;
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state_of(resource) };
+                let state = if crate::list::thin::wanted() {
+                    u32::MAX
+                } else {
+                    state_of(resource)
+                };
                 Some((copy, state, part))
             })
             .collect();
@@ -1052,18 +1089,30 @@ extern "system" fn present(
             // The state the lists recorded so far leave it in (the next
             // frame's, recorded before this is shown, go on from there).
             crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+                let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                    .map_or(COPY_SOURCE, |(_, before)| before);
                 crate::resource::host_transition(resource, state);
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                let state = if crate::list::thin::wanted() {
+                    u32::MAX
+                } else {
+                    state
+                };
                 (resource as usize, copy, state)
             })
         } else {
             None
         };
         let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(this, texture.map(|(_, copy, state)| (copy, state, None)).into_iter().collect(), Shown { frame, resource });
+        behind::present(
+            this,
+            texture
+                .map(|(_, copy, state)| (copy, state, None))
+                .into_iter()
+                .collect(),
+            Shown { frame, resource },
+        );
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1080,15 +1129,23 @@ extern "system" fn present(
             behind::drain();
         }
         let shown = shown(planes, plane_parameters);
-        let mut textures = shown
-            .iter()
-            .map(|&(resource, part)| Some((crate::resource::host_resource(resource)?, state_of(resource), part)));
+        let mut textures = shown.iter().map(|&(resource, part)| {
+            Some((
+                crate::resource::host_resource(resource)?,
+                state_of(resource),
+                part,
+            ))
+        });
         if let Some(Some(first)) = textures.next() {
-            let what = Shown { frame, resource: shown[0].0 as usize };
+            let what = Shown {
+                frame,
+                resource: shown[0].0 as usize,
+            };
             if shown.len() == 1 {
                 show(first.0, first.1, what);
             } else {
-                let all: Vec<crate::host::Shown> = std::iter::once(first).chain(textures.flatten()).collect();
+                let all: Vec<crate::host::Shown> =
+                    std::iter::once(first).chain(textures.flatten()).collect();
                 show_planes(&all, what);
             }
         }
@@ -1265,7 +1322,9 @@ extern "system" fn copy_page_mappings(
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
     }
     S_OK
 }
@@ -1398,7 +1457,10 @@ mod tests {
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
         let (start, end) = (0xd_0419_6698, 0xd_0419_6690);
-        assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
+        assert_eq!(
+            as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000),
+            4_000_000
+        );
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);
     }

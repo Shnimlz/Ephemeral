@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
 
+[lints]
+workspace = true
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -88,6 +91,4 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
-# this fork's newer GPU code still lack one.
-undocumented_unsafe_blocks = "allow"
+undocumented_unsafe_blocks = "deny"

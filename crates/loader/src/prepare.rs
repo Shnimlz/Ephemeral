@@ -39,7 +39,8 @@ impl PreparedImage {
 ///   directory is cleared: we bind the original slots using `info.imports`;
 /// * TLS callback pointer cleared: the OS still allocates static TLS for
 ///   the image, but callbacks only run when we call them (after binding);
-///   its base relocation is made a no-op so the 0 survives a rebase;
+///   its base relocation is made a no-op so the 0 survives a rebase.
+///
 /// Images that require FORCE_INTEGRITY are rejected.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;

@@ -318,9 +318,7 @@ enum RarState {
     /// `(mid_mode & 1) != 0` and `mid_mode` has no UAV fence bits, followed
     /// only by non-atomic UAV or stage-output stores; drops `B_mid` if the
     /// block terminates in `Term::Ret`.
-    TailBeforeRet {
-        mid_pos: usize,
-    },
+    TailBeforeRet { mid_pos: usize },
 }
 
 impl BarrierState {
@@ -410,10 +408,7 @@ impl BarrierState {
                                 saw_lds_load: false,
                             }
                         }
-                    } else if (mid_mode & 9) == 9
-                        && (m & 9) != 0
-                        && (mid_mode & m) == m
-                    {
+                    } else if (mid_mode & 9) == 9 && (m & 9) != 0 && (mid_mode & m) == m {
                         RarState::AfterMid {
                             anchor_mode: mid_mode,
                             mid_mode: m,
@@ -749,7 +744,15 @@ impl Module {
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(repl, x, holds != (k != 0), facts, learned, depth - 1, ext_fold);
+                self.learn(
+                    repl,
+                    x,
+                    holds != (k != 0),
+                    facts,
+                    learned,
+                    depth - 1,
+                    ext_fold,
+                );
             }
             // The opposite comparison of the same operands (and, under
             // `EXT_FOLD`, canonicalised so flipped operands hit the same entry).
@@ -769,8 +772,7 @@ impl Module {
                     }
                 } else {
                     let key = (opposite(p), a, b);
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        facts.compares.entry(key)
+                    if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key)
                     {
                         e.insert(!holds);
                         learned.compares.push(key);
@@ -856,10 +858,16 @@ impl Module {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
-                            let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
+                            let (inner, k) = if self.float_k(*b).is_some() {
+                                (*a, *b)
+                            } else {
+                                (*b, *a)
+                            };
                             let k = self.float_k(k).and_then(|_| of(k))?;
                             let V::Inst(j) = inner else { return None };
-                            let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
+                            let Op::Call(_, inner) = &self.insts[j as usize].op else {
+                                return None;
+                            };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
                             (code == other).then_some(())?;
@@ -972,9 +980,7 @@ impl Module {
                 let (_, k2) = self.int_k(f)?;
                 Some((c, k1, k2))
             }
-            Op::Cast(Cast::ZExt, b) if self.int_bits(self.type_of(b)) == Some(1) => {
-                Some((b, 1, 0))
-            }
+            Op::Cast(Cast::ZExt, b) if self.int_bits(self.type_of(b)) == Some(1) => Some((b, 1, 0)),
             Op::Cast(Cast::SExt, b) if self.int_bits(self.type_of(b)) == Some(1) => {
                 Some((b, mask(bits), 0))
             }
@@ -2018,10 +2024,9 @@ impl Module {
                                 let (root, _) = self.trace_ptr(ptr, &escaped);
                                 barriers.on_load(root);
                             }
-                            Op::Store(..)
-                            | Op::AtomicRmw(..)
-                            | Op::CmpXchg(..)
-                            | Op::Phi(_) => barriers.reset(),
+                            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => {
+                                barriers.reset()
+                            }
                             Op::Call(f, args) => match class {
                                 Effect::Reads | Effect::Lanes => barriers.reset(),
                                 Effect::Pure => {
@@ -2108,9 +2113,7 @@ impl Module {
                                         PtrPath::Dynamic => {
                                             pending_const_stores.retain(|(pg, _), _| *pg != g);
                                             pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
-                                            priv_vals
-                                                .dyn_vals
-                                                .insert((g, ptr, val_ty), V::Inst(i));
+                                            priv_vals.dyn_vals.insert((g, ptr, val_ty), V::Inst(i));
                                         }
                                     }
                                 }
@@ -2734,11 +2737,7 @@ impl Module {
                                 Some(ph) => ph,
                                 None => {
                                     let ph = self.split_preheader(
-                                        entry_pred,
-                                        header,
-                                        &mut tree,
-                                        &mut loops,
-                                        idx,
+                                        entry_pred, header, &mut tree, &mut loops, idx,
                                     );
                                     preheader = Some(ph);
                                     ph
@@ -4264,18 +4263,40 @@ mod tests {
             },
             _ => panic!("expected inst, got {v:?}"),
         };
-        let V::Inst(or_id) = unwrap_zext(st[4][0]) else { panic!() };
+        let V::Inst(or_id) = unwrap_zext(st[4][0]) else {
+            panic!()
+        };
         assert!(matches!(m.insts[or_id as usize].op, Op::Bin(Bin::Or, a, b) if (a, b) == (c2, b2)));
-        let V::Inst(and_id) = unwrap_zext(st[4][1]) else { panic!() };
-        assert!(matches!(m.insts[and_id as usize].op, Op::Bin(Bin::And, a, b) if (a, b) == (c2, b2)));
-        let V::Inst(not_id) = unwrap_zext(st[5][0]) else { panic!() };
-        assert!(matches!(m.insts[not_id as usize].op, Op::Cmp(pred::NE, a, k) if (a, k) == (x, k10)));
+        let V::Inst(and_id) = unwrap_zext(st[4][1]) else {
+            panic!()
+        };
+        assert!(
+            matches!(m.insts[and_id as usize].op, Op::Bin(Bin::And, a, b) if (a, b) == (c2, b2))
+        );
+        let V::Inst(not_id) = unwrap_zext(st[5][0]) else {
+            panic!()
+        };
+        assert!(
+            matches!(m.insts[not_id as usize].op, Op::Cmp(pred::NE, a, k) if (a, k) == (x, k10))
+        );
         assert_eq!(unwrap_zext(st[5][1]), c2, "eq(select(c2,10,20),10) => c2");
-        assert_eq!(unwrap_zext(st[6][0]), V::Inst(not_id), "eq(select(c2,10,20),20) => !c2");
+        assert_eq!(
+            unwrap_zext(st[6][0]),
+            V::Inst(not_id),
+            "eq(select(c2,10,20),20) => !c2"
+        );
         assert_eq!(st[6][1], k0, "eq(select(c2,10,20),30) => false");
-        assert_eq!(unwrap_zext(st[7][0]), V::Inst(not_id), "eq(zext c2, 0) => !c2");
+        assert_eq!(
+            unwrap_zext(st[7][0]),
+            V::Inst(not_id),
+            "eq(zext c2, 0) => !c2"
+        );
         assert_eq!(unwrap_zext(st[7][1]), c2, "eq(zext c2, 1) => c2");
-        assert_eq!(unwrap_zext(st[8][0]), V::Inst(not_id), "ne(1, zext c2) => !c2");
+        assert_eq!(
+            unwrap_zext(st[8][0]),
+            V::Inst(not_id),
+            "ne(1, zext c2) => !c2"
+        );
         assert_eq!(st[8][1], z, "and(zext c2, 1) => zext c2");
         assert_eq!(st[9][0], k0, "and(zext c2, 2) => 0");
         m.write();
@@ -4350,7 +4371,8 @@ mod tests {
                 let mut k = kit();
                 let (i32t, f32t) = (k.m.int(32), k.m.float());
                 let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
-                let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+                let inp =
+                    k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
                 let (k0, k1) = (k.m.i32(0), k.m.i32(1));
                 let a = k.m.call(k.b, inp, vec![k0, k0]);
                 let b = k.m.call(k.b, inp, vec![k1, k0]);
@@ -4418,7 +4440,8 @@ mod tests {
         let lds = k.m.global("lds", arr, 3);
         let bty = k.m.func_ty(void, vec![i32t, i32t]);
         k.m.ptr(bty);
-        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let barrier =
+            k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
         let (k0, k1, k2, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(9), k.m.i32(80));
         let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
         let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
@@ -4478,7 +4501,10 @@ mod tests {
         );
         assert_eq!(st[3][0], v2, "pa0 forwarded across barrier");
         assert_eq!(st[3][1], lds0_after_bar, "lds0 NOT reused across barrier");
-        assert_eq!(st[4][0], pa0_after_dyn, "pa0 NOT forwarded across dynamic store to priv_a");
+        assert_eq!(
+            st[4][0], pa0_after_dyn,
+            "pa0 NOT forwarded across dynamic store to priv_a"
+        );
         assert_eq!(st[4][1], v1, "pb0 forwarded across dynamic store to priv_a");
 
         let count_stores_to = |ptr: V| -> usize {
@@ -4488,9 +4514,21 @@ mod tests {
                 .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == ptr))
                 .count()
         };
-        assert_eq!(count_stores_to(pa0), 1, "first dead store to pa0 eliminated");
-        assert_eq!(count_stores_to(lds0), 2, "pre-barrier lds0 kept; dead post-barrier lds0 dropped");
-        assert_eq!(count_stores_to(lds1), 2, "intervening dynamic lds load preserves both lds1 stores");
+        assert_eq!(
+            count_stores_to(pa0),
+            1,
+            "first dead store to pa0 eliminated"
+        );
+        assert_eq!(
+            count_stores_to(lds0),
+            2,
+            "pre-barrier lds0 kept; dead post-barrier lds0 dropped"
+        );
+        assert_eq!(
+            count_stores_to(lds1),
+            2,
+            "intervening dynamic lds load preserves both lds1 stores"
+        );
         k.m.write();
     }
 
@@ -4530,11 +4568,24 @@ mod tests {
         k.m.optimise(MEM_FWD | DEAD);
 
         let st = stores(&k.m, k.b);
-        assert_eq!(st[0], [win_dyn, win_dyn], "dynamic LDS store not forwarded; load reused");
-        assert_eq!(st[1][0], after_dyn, "dynamic LDS overwrite invalidates cached load and does not forward");
+        assert_eq!(
+            st[0],
+            [win_dyn, win_dyn],
+            "dynamic LDS store not forwarded; load reused"
+        );
+        assert_eq!(
+            st[1][0], after_dyn,
+            "dynamic LDS overwrite invalidates cached load and does not forward"
+        );
         assert_eq!(st[1][1], win_c, "const LDS store not forwarded");
-        assert_eq!(st[2][0], win_c, "const LDS load reused across unrelated const LDS store");
-        assert_eq!(st[2][1], after_c, "const LDS overwrite invalidates cached load and does not forward");
+        assert_eq!(
+            st[2][0], win_c,
+            "const LDS load reused across unrelated const LDS store"
+        );
+        assert_eq!(
+            st[2][1], after_c,
+            "const LDS overwrite invalidates cached load and does not forward"
+        );
 
         let count_stores_to = |ptr: V| -> usize {
             k.m.blocks[k.b]
@@ -4543,8 +4594,16 @@ mod tests {
                 .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == ptr))
                 .count()
         };
-        assert_eq!(count_stores_to(lds_dyn), 2, "observed dynamic LDS store must not be dropped");
-        assert_eq!(count_stores_to(lds0), 2, "observed const LDS store must not be dropped");
+        assert_eq!(
+            count_stores_to(lds_dyn),
+            2,
+            "observed dynamic LDS store must not be dropped"
+        );
+        assert_eq!(
+            count_stores_to(lds0),
+            2,
+            "observed const LDS store must not be dropped"
+        );
         k.m.write();
     }
 
@@ -4558,7 +4617,8 @@ mod tests {
         let ptr_ty = k.m.ptr(i32t);
         let cty = k.m.func_ty(i32t, vec![ptr_ty]);
         k.m.ptr(cty);
-        let escape_fn = k.m.function("dx.op.unknownMutate", cty, Some(Attr::NoUnwind), false);
+        let escape_fn =
+            k.m.function("dx.op.unknownMutate", cty, Some(Attr::NoUnwind), false);
         let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
         let p0 = k.m.element(k.b, p, k0);
         k.m.store(k.b, p0, k1);
@@ -4567,7 +4627,11 @@ mod tests {
         k.m.call(k.b, k.writes, vec![after, k2]);
         k.m.terminate(k.b, Term::Ret);
         k.m.optimise(MEM_FWD | DEAD);
-        assert_eq!(stores(&k.m, k.b), [[after, k2]], "escaped global must reload after call");
+        assert_eq!(
+            stores(&k.m, k.b),
+            [[after, k2]],
+            "escaped global must reload after call"
+        );
         k.m.write();
 
         // Loop header (2 preds) must NOT inherit preheader private global value across backedge.
@@ -4651,7 +4715,10 @@ mod tests {
                 .iter()
                 .filter(|&&id| matches!(k2m.m.insts[id as usize].op, Op::Store(..)))
                 .count();
-            assert_eq!(rem_stores, 1, "overwritten store via equivalent scalar GEP drops first");
+            assert_eq!(
+                rem_stores, 1,
+                "overwritten store via equivalent scalar GEP drops first"
+            );
             let _ = k2;
         }
 
@@ -4686,7 +4753,10 @@ mod tests {
                 .iter()
                 .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == f0))
                 .count();
-            assert_eq!(f0_stores, 2, "whole-aggregate load must preserve preceding field store");
+            assert_eq!(
+                f0_stores, 2,
+                "whole-aggregate load must preserve preceding field store"
+            );
         }
 
         // 1b: Signed negative GEP index (`gep i32, (gep [4 x i32], g, 0, 1), -1` == `[0]`,
@@ -4721,13 +4791,19 @@ mod tests {
             k.m.optimise(MEM_FWD | DEAD);
             let st = stores(&k.m, k.b);
             assert_eq!(st[0][0], v2, "gep(p1, -1) must alias p0 and forward v2");
-            assert_eq!(st[1][0], after_oob_st, "OOB negative GEP store must invalidate p0");
+            assert_eq!(
+                st[1][0], after_oob_st,
+                "OOB negative GEP store must invalidate p0"
+            );
             let p0_stores = k.m.blocks[k.b]
                 .body
                 .iter()
                 .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p0))
                 .count();
-            assert_eq!(p0_stores, 2, "OOB negative GEP load must preserve earlier p0 store");
+            assert_eq!(
+                p0_stores, 2,
+                "OOB negative GEP load must preserve earlier p0 store"
+            );
         }
 
         // 1c: Multi-dimensional array flattening `gep i32, (gep [2 x [2 x i32]], g, 0, 0, 1), 1`
@@ -4786,7 +4862,8 @@ mod tests {
             let mut p_deep_const = p0;
             let mut p_deep_dyn = k.m.element(k.b, g, dyn_idx);
             for _ in 0..35 {
-                p_deep_const = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_const, vec![k0]));
+                p_deep_const =
+                    k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_const, vec![k0]));
                 p_deep_dyn = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_dyn, vec![k0]));
             }
 
@@ -4800,7 +4877,8 @@ mod tests {
             k.m.store(k.b, p_deep_dyn, v1);
             let after_deep_st = k.m.load(k.b, p0);
             k.m.store(k.b, p0, v2);
-            let deep_rmw = k.m.atomic(k.b, crate::emit::bitcode::Rmw::Add, p_deep_dyn, k1);
+            let deep_rmw =
+                k.m.atomic(k.b, crate::emit::bitcode::Rmw::Add, p_deep_dyn, k1);
             let after_deep_rmw = k.m.load(k.b, p0);
 
             k.m.call(k.b, k.writes, vec![after_deep_const, deep_rd]);
@@ -4810,8 +4888,14 @@ mod tests {
             k.m.optimise(MEM_FWD | DEAD);
             let st = stores(&k.m, k.b);
             assert_eq!(st[0][0], v2, "36-hop constant GEP must alias p0");
-            assert_eq!(st[1][0], after_deep_st, "36-hop dynamic GEP store must invalidate p0");
-            assert_eq!(st[2][0], after_deep_rmw, "36-hop dynamic GEP atomic must invalidate p0");
+            assert_eq!(
+                st[1][0], after_deep_st,
+                "36-hop dynamic GEP store must invalidate p0"
+            );
+            assert_eq!(
+                st[2][0], after_deep_rmw,
+                "36-hop dynamic GEP atomic must invalidate p0"
+            );
             let p0_stores = k.m.blocks[k.b]
                 .body
                 .iter()
@@ -4831,9 +4915,20 @@ mod tests {
             let mut k = kit();
             let i32t = k.m.int(32);
             let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
-            let inp = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
-            let wave = k.m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
+            let inp =
+                k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+            let cb = k.m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                fty,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let wave = k.m.function(
+                "dx.op.waveReadLaneFirst.i32",
+                fty,
+                Some(Attr::NoUnwind),
+                false,
+            );
             let (k0, k1, k3, k7, km1) = (
                 k.m.i32(0),
                 k.m.i32(1),
@@ -4876,33 +4971,79 @@ mod tests {
             k.m.set_phi(final_acc, vec![(k0, k.b), (next_acc, head)]);
             k.m.call(exit, k.writes, vec![k0, final_acc]);
             k.m.terminate(exit, Term::Ret);
-            (k.m, k.b, head, inv1, inv2, inv_div_safe, inv_cb, unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op)
+            (
+                k.m,
+                k.b,
+                head,
+                inv1,
+                inv2,
+                inv_div_safe,
+                inv_cb,
+                unsafe_udiv,
+                unsafe_sdiv_m1,
+                mem_read,
+                lane_op,
+            )
         };
 
-        let (mut m, entry, head, inv1, inv2, inv_div_safe, inv_cb, unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op) =
-            build();
+        let (
+            mut m,
+            entry,
+            head,
+            inv1,
+            inv2,
+            inv_div_safe,
+            inv_cb,
+            unsafe_udiv,
+            unsafe_sdiv_m1,
+            mem_read,
+            lane_op,
+        ) = build();
         m.optimise(LICM);
         let Some(Term::CondBr(_, ph, _)) = m.blocks[entry].term else {
             panic!("entry should stay CondBr");
         };
-        assert_ne!(ph, head, "conditional entry must split a dedicated preheader");
+        assert_ne!(
+            ph, head,
+            "conditional entry must split a dedicated preheader"
+        );
         assert!(matches!(m.blocks[ph].term, Some(Term::Br(h)) if h == head));
         let inst_id = |v: V| match v {
             V::Inst(i) => i,
             _ => unreachable!(),
         };
         for v in [inv1, inv2, inv_div_safe, inv_cb] {
-            assert!(m.blocks[ph].body.contains(&inst_id(v)), "{v:?} should be hoisted to preheader");
-            assert!(!m.blocks[head].body.contains(&inst_id(v)), "{v:?} should leave loop header");
+            assert!(
+                m.blocks[ph].body.contains(&inst_id(v)),
+                "{v:?} should be hoisted to preheader"
+            );
+            assert!(
+                !m.blocks[head].body.contains(&inst_id(v)),
+                "{v:?} should leave loop header"
+            );
         }
         for v in [unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op] {
-            assert!(m.blocks[head].body.contains(&inst_id(v)), "{v:?} must NOT be hoisted");
-            assert!(!m.blocks[ph].body.contains(&inst_id(v)), "{v:?} must NOT be in preheader");
+            assert!(
+                m.blocks[head].body.contains(&inst_id(v)),
+                "{v:?} must NOT be hoisted"
+            );
+            assert!(
+                !m.blocks[ph].body.contains(&inst_id(v)),
+                "{v:?} must NOT be in preheader"
+            );
         }
         for &p in &m.blocks[head].phis {
-            let Op::Phi(inc) = &m.insts[p as usize].op else { panic!() };
-            assert!(inc.iter().any(|&(_, from)| from == ph), "phi must name split preheader");
-            assert!(!inc.iter().any(|&(_, from)| from == entry), "phi must not name stale entry");
+            let Op::Phi(inc) = &m.insts[p as usize].op else {
+                panic!()
+            };
+            assert!(
+                inc.iter().any(|&(_, from)| from == ph),
+                "phi must name split preheader"
+            );
+            assert!(
+                !inc.iter().any(|&(_, from)| from == entry),
+                "phi must not name stale entry"
+            );
         }
         m.write();
 
@@ -4960,12 +5101,24 @@ mod tests {
             let aty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
             let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
             let uty = k.m.func_ty(f32t, vec![i32t, f32t]);
-            let heap =
-                k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
-            let ann = k.m.function("dx.op.annotateHandle", aty, Some(Attr::ReadNone), false);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
-            let dims = k.m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
-            let unary = k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
+            let heap = k.m.function(
+                "dx.op.createHandleFromHeap",
+                hty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let ann =
+                k.m.function("dx.op.annotateHandle", aty, Some(Attr::ReadNone), false);
+            let cb = k.m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                fty,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let dims =
+                k.m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+            let unary =
+                k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
             let (k0, k1, k4, k13, k59, k72, k216, k218) = (
                 k.m.i32(0),
                 k.m.i32(1),
@@ -5035,9 +5188,18 @@ mod tests {
             let cg = k.m.constant_global("tbl", c_init);
             let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
             let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
-            let heap =
-                k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let heap = k.m.function(
+                "dx.op.createHandleFromHeap",
+                hty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let cb = k.m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                fty,
+                Some(Attr::ReadOnly),
+                false,
+            );
             let (k0, k1, k4, k59, k218) = (
                 k.m.i32(0),
                 k.m.i32(1),
@@ -5086,18 +5248,19 @@ mod tests {
             let dty = k.m.func_ty(void, vec![i32t, i1t]);
             let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
             k.m.ptr(dty);
-            let discard = k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let discard =
+                k.m.function("dx.op.discard", dty, Some(Attr::NoUnwind), false);
+            let cb = k.m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                fty,
+                Some(Attr::ReadOnly),
+                false,
+            );
             let arr4 = k.m.array(4, i32t);
             let c_init = k.m.undef(arr4);
             let cg = k.m.constant_global("tbl_d", c_init);
-            let (k0, k1, k4, k59, k82) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(4),
-                k.m.i32(59),
-                k.m.i32(82),
-            );
+            let (k0, k1, k4, k59, k82) =
+                (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59), k.m.i32(82));
             let dyn_idx = k.m.call(k.b, k.reads, vec![k0, k0]);
             let bad = k.m.cmp(k.b, pred::IUGE, dyn_idx, k4);
             let ptr_dyn = k.m.element(k.b, cg, dyn_idx);
@@ -5147,7 +5310,12 @@ mod tests {
             let mut k = kit();
             let i32t = k.m.int(32);
             let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+            let cb = k.m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                fty,
+                Some(Attr::ReadOnly),
+                false,
+            );
             let (k0, k1, k4, k59) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(59));
             let (head, b1, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
             k.m.terminate(k.b, Term::Br(head));
@@ -5186,7 +5354,8 @@ mod tests {
                 k.m.i8(u8::MAX),
             );
             let flag = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let p_neg_i8 = k.m.push(k.b, ptr_i32, Op::Gep(arr512, cg, vec![k0, km1_i8]));
+            let p_neg_i8 =
+                k.m.push(k.b, ptr_i32, Op::Gep(arr512, cg, vec![k0, km1_i8]));
             let p_mismatch = k.m.push(k.b, ptr_i32, Op::Gep(arr4, cg, vec![k0, k1]));
             let p_ok = k.m.push(k.b, ptr_i32, Op::Gep(arr512, cg, vec![k0, k7]));
 
@@ -5238,7 +5407,8 @@ mod tests {
         let (i32t, void) = (k.m.int(32), k.m.void());
         let bty = k.m.func_ty(void, vec![i32t, i32t]);
         k.m.ptr(bty);
-        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let barrier =
+            k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
         let arr = k.m.array(4, i32t);
         let lds = k.m.global("lds", arr, 3);
         let (k0, k1, k8, k9, k11, k80) = (
@@ -5292,7 +5462,11 @@ mod tests {
             vec![11, 9, 11, 8, 1, 9],
             "only strictly covered adjacent barriers should drop"
         );
-        assert_eq!(barrier_modes(next), vec![9], "cross-block barrier must stay");
+        assert_eq!(
+            barrier_modes(next),
+            vec![9],
+            "cross-block barrier must stay"
+        );
         k.m.write();
     }
 
@@ -5319,7 +5493,8 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let arr = k.m.array(8, i32t);
             let lds = k.m.global("lds", arr, 3);
             let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
@@ -5359,17 +5534,13 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let arr = k.m.array(8, i32t);
             let lds = k.m.global("lds", arr, 3);
             let priv_g = k.m.global("priv_g", arr, 0);
-            let (k0, k1, k2, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(2),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
+            let (k0, k1, k2, k9, k80) =
+                (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(9), k.m.i32(80));
             let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
             let p0 = k.m.element(k.b, lds, k0);
             let p1 = k.m.element(k.b, lds, k1);
@@ -5407,7 +5578,8 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let arr = k.m.array(4, i32t);
             let lds = k.m.global("lds", arr, 3);
             let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
@@ -5436,7 +5608,8 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let arr = k.m.array(4, i32t);
             let lds = k.m.global("lds", arr, 3);
             let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
@@ -5467,11 +5640,16 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let fty_i32 = k.m.func_ty(i32t, vec![i32t, i32t]);
             k.m.ptr(fty_i32);
-            let uav_atomic =
-                k.m.function("dx.op.atomicBinOp.i32", fty_i32, Some(Attr::NoUnwind), false);
+            let uav_atomic = k.m.function(
+                "dx.op.atomicBinOp.i32",
+                fty_i32,
+                Some(Attr::NoUnwind),
+                false,
+            );
             let wave_op = k.m.function(
                 "dx.op.waveReadLaneFirst.i32",
                 fty_i32,
@@ -5480,13 +5658,8 @@ mod tests {
             );
             let arr = k.m.array(4, i32t);
             let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k2, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(2),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
+            let (k0, k1, k2, k9, k80) =
+                (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(9), k.m.i32(80));
             let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
             let p0 = k.m.element(k.b, lds, k0);
             let p1 = k.m.element(k.b, lds, k1);
@@ -5543,16 +5716,12 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let arr = k.m.array(4, i32t);
             let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k8, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(8),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
+            let (k0, k1, k8, k9, k80) =
+                (k.m.i32(0), k.m.i32(1), k.m.i32(8), k.m.i32(9), k.m.i32(80));
             let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
             let cond = k.m.cmp(k.b, pred::EQ, v0, k1);
             let p0 = k.m.element(k.b, lds, k0);
@@ -5604,10 +5773,20 @@ mod tests {
             let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
             let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
             let uty = k.m.func_ty(f32t, vec![i32t, f32t]);
-            let heap =
-                k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
-            let unary = k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
+            let heap = k.m.function(
+                "dx.op.createHandleFromHeap",
+                hty,
+                Some(Attr::ReadNone),
+                false,
+            );
+            let cb = k.m.function(
+                "dx.op.cbufferLoadLegacy.i32",
+                fty,
+                Some(Attr::ReadOnly),
+                false,
+            );
+            let unary =
+                k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
             let (k0, k1, k4, k13, k59, k218) = (
                 k.m.i32(0),
                 k.m.i32(1),
@@ -5649,7 +5828,9 @@ mod tests {
             k.m.terminate(latch, Term::CondBr(more, head, exit));
             k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
             k.m.terminate(exit, Term::Ret);
-            (k.m, k.b, head, guarded, guar_alu, h_const, cb_v, pure_sin, cond_alu)
+            (
+                k.m, k.b, head, guarded, guar_alu, h_const, cb_v, pure_sin, cond_alu,
+            )
         };
 
         // 1) Plain `LICM` (512): hoists guaranteed `guar_alu`, keeps conditional `pure_sin` & `cond_alu`.
@@ -5707,7 +5888,8 @@ mod tests {
             let (i32t, void) = (k.m.int(32), k.m.void());
             let bty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let barrier =
+                k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
             let arr = k.m.array(4, i32t);
             let priv_g = k.m.global("p_g", arr, 0);
             let lds = k.m.global("s_g", arr, 3);
@@ -5778,7 +5960,10 @@ mod tests {
         let (mut m_def, entry, head, guarded, mul8, p0_ld, inv, spec_inv) = build();
         m_def.optimise(DEFAULT);
         assert!(
-            matches!(m_def.insts[inst_id(mul8) as usize].op, Op::Bin(Bin::Mul, ..)),
+            matches!(
+                m_def.insts[inst_id(mul8) as usize].op,
+                Op::Bin(Bin::Mul, ..)
+            ),
             "DEFAULT=63 must leave EXT_FOLD off"
         );
         assert!(
@@ -5793,12 +5978,19 @@ mod tests {
             m_def.blocks[guarded].body.contains(&inst_id(spec_inv)),
             "DEFAULT=63 must leave SPEC_LICM off"
         );
-        assert_eq!(count_barriers(&m_def, entry), 2, "DEFAULT=63 must leave BARRIERS off");
+        assert_eq!(
+            count_barriers(&m_def, entry),
+            2,
+            "DEFAULT=63 must leave BARRIERS off"
+        );
 
         let (mut m_all, entry, head, guarded, mul8, p0_ld, inv, spec_inv) = build();
         m_all.optimise(opt_all);
         assert!(
-            matches!(m_all.insts[inst_id(mul8) as usize].op, Op::Bin(Bin::Shl, ..)),
+            matches!(
+                m_all.insts[inst_id(mul8) as usize].op,
+                Op::Bin(Bin::Shl, ..)
+            ),
             "ALL&!WIDE must enable EXT_FOLD"
         );
         assert!(
@@ -5815,7 +6007,11 @@ mod tests {
                 && !m_all.blocks[guarded].body.contains(&inst_id(spec_inv)),
             "ALL&!WIDE must enable SPEC_LICM"
         );
-        assert_eq!(count_barriers(&m_all, entry), 1, "ALL&!WIDE must enable BARRIERS");
+        assert_eq!(
+            count_barriers(&m_all, entry),
+            1,
+            "ALL&!WIDE must enable BARRIERS"
+        );
     }
 
     // ---- dxil.dll validation, hardware GPU parity & GPU timestamps ----
@@ -5889,8 +6085,14 @@ mod tests {
                 let yes = s.m.bool(true);
                 let no = s.m.bool(false);
                 let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
-                let cb0 =
-                    s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let cb0 = s.op(
+                    e,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    s.t.cbuf_ret,
+                    59,
+                    &[ud, k0],
+                );
                 let seed = s.m.extract(e, cb0, 0);
                 let limit = s.m.extract(e, cb0, 1);
                 let dyn_div = s.m.extract(e, cb0, 2); // non-zero when loop runs; 0 when limit == 0
@@ -6027,8 +6229,14 @@ mod tests {
                 );
                 let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
                 let lane = s.m.bin(e, Bin::And, tid, k63);
-                let cb0 =
-                    s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let cb0 = s.op(
+                    e,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    s.t.cbuf_ret,
+                    59,
+                    &[ud, k0],
+                );
                 let k = s.m.extract(e, cb0, 0);
                 let iters = s.m.extract(e, cb0, 1);
                 let uav = s.heap_handle(e, k0, false, false, (11 | 0x1000, 0));
@@ -6067,7 +6275,9 @@ mod tests {
                     Attr::NoUnwind,
                     void,
                     140,
-                    &[uav, byte_off, undef, next_acc, undef, undef, undef, mask1, k4],
+                    &[
+                        uav, byte_off, undef, next_acc, undef, undef, undef, mask1, k4,
+                    ],
                 );
                 let _ = k80;
                 s.m.terminate(exit, Term::Ret);
@@ -6253,13 +6463,19 @@ mod tests {
                         Height: 1,
                         DepthOrArraySize: 1,
                         MipLevels: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
                         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                         Flags: flags,
                         ..Default::default()
                     };
                     dev.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap,
+                            ..Default::default()
+                        },
                         D3D12_HEAP_FLAG_NONE,
                         &desc,
                         state,
@@ -6297,9 +6513,9 @@ mod tests {
                         ..Default::default()
                     })
                     .map_err(err)?;
-                let inc = dev.GetDescriptorHandleIncrementSize(
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                ) as usize;
+                let inc = dev
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
                 let mut cpu = view_heap.GetCPUDescriptorHandleForHeapStart();
                 let mut keep_srvs = Vec::with_capacity(extra_srvs);
                 for _ in 0..extra_srvs {
@@ -6350,8 +6566,7 @@ mod tests {
                 )
                 .map_err(err)?;
                 let qheap = qheap.ok_or_else(|| "no query heap".to_owned())?;
-                let fence: ID3D12Fence =
-                    dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+                let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
                 let mut fence_val = 0u64;
                 let mut times_us = Vec::with_capacity(samples);
                 let mut first_out = Vec::new();
@@ -6489,8 +6704,14 @@ mod tests {
                     dispatch_timed(&host, &loop_def, &consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
                 let (out_all, _) =
                     dispatch_timed(&host, &loop_all, &consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
-                assert_eq!(out_def, out0, "loop shader DEFAULT parity mismatch for {consts:?}");
-                assert_eq!(out_all, out0, "loop shader OPT_ALL parity mismatch for {consts:?}");
+                assert_eq!(
+                    out_def, out0,
+                    "loop shader DEFAULT parity mismatch for {consts:?}"
+                );
+                assert_eq!(
+                    out_all, out0,
+                    "loop shader OPT_ALL parity mismatch for {consts:?}"
+                );
             }
 
             // 2) LDS + redundant barrier elimination parity:
@@ -6532,11 +6753,15 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(ga[0], g0[0], "GFX10 translated compute loop parity mismatch");
+            assert_eq!(
+                ga[0], g0[0],
+                "GFX10 translated compute loop parity mismatch"
+            );
             for (l, &got) in ga[0].iter().enumerate() {
                 let inv = (l as u32 + 11).wrapping_mul(8).wrapping_add(7);
-                let want: u32 =
-                    (0..32u32).map(|it| inv.wrapping_add(it)).fold(0u32, u32::wrapping_add);
+                let want: u32 = (0..32u32)
+                    .map(|it| inv.wrapping_add(it))
+                    .fold(0u32, u32::wrapping_add);
                 assert_eq!(got, want, "lane {l} analytical mismatch");
             }
 
@@ -6612,7 +6837,10 @@ mod tests {
             };
             let wf0 = wf_build(0);
             let wfa = wf_build(OPT_ALL);
-            assert!(wfa.dxil.len() < wf0.dxil.len(), "waterfall shader should shrink");
+            assert!(
+                wfa.dxil.len() < wf0.dxil.len(),
+                "waterfall shader should shrink"
+            );
             let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
             let second: Vec<u32> = (0..32).map(|i| 200 + i).collect();
             let wf_views = [
@@ -6654,7 +6882,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(out_wfa[0], out_wf0[0], "waterfall compute shader parity mismatch");
+            assert_eq!(
+                out_wfa[0], out_wf0[0],
+                "waterfall compute shader parity mismatch"
+            );
         }
 
         #[test]
@@ -6777,7 +7008,11 @@ mod tests {
                     lower::TEST_HOST_WAVE.set(was);
                     res_lower.expect("lower split_lds Wave32")
                 });
-                assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds lowering");
+                assert_eq!(
+                    lowered.wave_size,
+                    Some(32),
+                    "expected Wave32 split_lds lowering"
+                );
                 let shader = HostShader {
                     stage: HwStage::Cs,
                     dxil: lowered.dxil,
@@ -6892,14 +7127,24 @@ mod tests {
             };
 
             for (label, body, unopt_pat, opt_pat) in [
-                ("adjacent_rar", rar_words.as_slice(), "BWBRBRBWBR", "BWBRRBWBR"),
+                (
+                    "adjacent_rar",
+                    rar_words.as_slice(),
+                    "BWBRBRBWBR",
+                    "BWBRRBWBR",
+                ),
                 (
                     "pure_alu_between_reads",
                     alu_between_words.as_slice(),
                     "BWBRBRBWBR",
                     "BWBRRBWBR",
                 ),
-                ("rar_before_ret", rar_end_words.as_slice(), "BWBRBR", "BWBRR"),
+                (
+                    "rar_before_ret",
+                    rar_end_words.as_slice(),
+                    "BWBRBR",
+                    "BWBRR",
+                ),
                 (
                     "neg_write_between_reads",
                     neg_wrwr_words.as_slice(),
@@ -6934,10 +7179,15 @@ mod tests {
                     let pb = dump_lds_pattern(&sb.dxil).expect("BARRIERS dump");
                     let pa = dump_lds_pattern(&sa.dxil).expect("OPT_ALL dump");
                     assert_eq!(p0, unopt_pat, "{label} mask=0 pattern");
-                    assert_eq!(pd, unopt_pat, "{label} mask=DEFAULT(63) leaves BARRIERS off");
+                    assert_eq!(
+                        pd, unopt_pat,
+                        "{label} mask=DEFAULT(63) leaves BARRIERS off"
+                    );
                     assert_eq!(pb, opt_pat, "{label} mask=BARRIERS pattern");
                     assert_eq!(pa, opt_pat, "{label} mask=OPT_ALL pattern");
-                    eprintln!("{label}: opt=0 `{p0}`, DEFAULT `{pd}` -> BARRIERS `{pb}`, OPT_ALL `{pa}`");
+                    eprintln!(
+                        "{label}: opt=0 `{p0}`, DEFAULT `{pd}` -> BARRIERS `{pb}`, OPT_ALL `{pa}`"
+                    );
                 }
                 for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref())] {
                     let Some(h) = host_opt else { continue };
@@ -6980,11 +7230,7 @@ mod tests {
                     } else if label == "rar_before_ret" {
                         for t in 0..64u32 {
                             let i = t as usize;
-                            assert_eq!(
-                                [outa[i], outa[64 + i]],
-                                [t ^ 32, t],
-                                "{label} thread {t}"
-                            );
+                            assert_eq!([outa[i], outa[64 + i]], [t ^ 32, t], "{label} thread {t}");
                         }
                     } else if label == "neg_atomic_between_reads" {
                         for t in 0..64u32 {
@@ -7127,7 +7373,9 @@ mod tests {
                 ("opt=OPT_ALL (4031)", OPT_ALL),
             ];
 
-            println!("\n=== Benchmark 1: Loop + LICM + EXT_FOLD + Select/ZExt (4096 groups x 64 threads, 256 iters) ===");
+            println!(
+                "\n=== Benchmark 1: Loop + LICM + EXT_FOLD + Select/ZExt (4096 groups x 64 threads, 256 iters) ==="
+            );
             let loop_consts = [17u32, 256, 5, 0.5f32.to_bits()];
             let mut ref_out = None;
             for (label, mask) in configs {
@@ -7157,7 +7405,9 @@ mod tests {
                 );
             }
 
-            println!("\n=== Benchmark 2: LDS + Redundant Barriers (4096 groups x 64 threads, 128 iters) ===");
+            println!(
+                "\n=== Benchmark 2: LDS + Redundant Barriers (4096 groups x 64 threads, 128 iters) ==="
+            );
             let lds_consts = [13u32, 128, 0, 0];
             let mut ref_out = None;
             for (label, mask) in configs {
@@ -7187,7 +7437,9 @@ mod tests {
                 );
             }
 
-            println!("\n=== Benchmark 3: Real GFX10 Translated Compute Loop (8192 groups x 32 threads, 512 iters) ===");
+            println!(
+                "\n=== Benchmark 3: Real GFX10 Translated Compute Loop (8192 groups x 32 threads, 512 iters) ==="
+            );
             let gfx_consts = [11u32, 512, 0, 0];
             let mut ref_out = None;
             for (label, mask) in configs {
@@ -7232,13 +7484,8 @@ mod tests {
                     s.lds_dwords = 8;
                     let lds = s.lds();
                     let (e, i32t, void) = (s.entry, s.t.i32, s.t.void);
-                    let (k0, k1, k3, k4, k16) = (
-                        s.m.i32(0),
-                        s.m.i32(1),
-                        s.m.i32(3),
-                        s.m.i32(4),
-                        s.m.i32(16),
-                    );
+                    let (k0, k1, k3, k4, k16) =
+                        (s.m.i32(0), s.m.i32(1), s.m.i32(3), s.m.i32(4), s.m.i32(16));
                     let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
                     let uav = s.heap_handle(e, k0, false, false, (11 | 0x1000, 0));
                     let mask4 = s.m.i8(0xf);

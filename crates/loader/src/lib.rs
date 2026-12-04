@@ -23,16 +23,18 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
 mod crash;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
 mod patch;
 pub mod prepare;
-pub(crate) mod publish;
-pub mod resolve;
 #[cfg(windows)]
 mod profile;
+#[cfg(any(windows, test))]
+pub(crate) mod publish;
+pub mod resolve;
 #[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
@@ -42,24 +44,25 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
-pub mod write_sites;
-#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub mod write_sites;
 
 #[cfg(windows)]
 pub use crash::{
-    allow_diagnostic_breakpoint, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    allow_diagnostic_breakpoint, locate, log_crash, log_crashes_to, note_title_output,
+    report_crashes, report_unhandled,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::{note_on_crash, save_on_crash};
 #[cfg(windows)]
 pub use patch::CodeWrite;
 pub use prepare::{PrepareError, PreparedImage, prepare};
+#[cfg(windows)]
+pub use profile::profile_on_schedule;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
-#[cfg(windows)]
-pub use profile::profile_on_schedule;
 #[cfg(windows)]
 pub use threads::disable_thread_calls;
 #[cfg(windows)]

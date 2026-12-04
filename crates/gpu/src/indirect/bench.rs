@@ -534,31 +534,61 @@ fn bench_indirect_merged() {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names outlive the call.
         unsafe {
-            D3DCompile(source.as_ptr().cast(), source.len(), s!("bench"), None, None, PCSTR(entry.as_ptr().cast()), PCSTR(target.as_ptr().cast()), 0, 0, &mut code, None).unwrap();
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                s!("bench"),
+                None,
+                None,
+                PCSTR(entry.as_ptr().cast()),
+                PCSTR(target.as_ptr().cast()),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .unwrap();
             let code = code.unwrap();
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec()
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+                .to_vec()
         }
     };
     // SAFETY: plain D3D12 object creation with valid descriptions; the
     // objects outlive every list recorded and run below.
     unsafe {
         let queue: ID3D12CommandQueue = device
-            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
             .unwrap();
-        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap();
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .unwrap();
         list.Close().unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let event = CreateEventW(None, false, false, None).unwrap();
         let frequency = queue.GetTimestampFrequency().unwrap() as f64;
 
         let pipeline = |source: &str| -> (ID3D12RootSignature, ID3D12PipelineState) {
-            let (vs, ps) = (compile_from(source, "vs", "vs_5_1"), compile_from(source, "ps", "ps_5_1"));
+            let (vs, ps) = (
+                compile_from(source, "vs", "vs_5_1"),
+                compile_from(source, "ps", "ps_5_1"),
+            );
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs).unwrap();
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
-                PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs.as_ptr().cast(),
+                    BytecodeLength: vs.len(),
+                },
+                PS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: ps.as_ptr().cast(),
+                    BytecodeLength: ps.len(),
+                },
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
                     FillMode: D3D12_FILL_MODE_SOLID,
@@ -568,10 +598,14 @@ fn bench_indirect_merged() {
                 },
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 ..Default::default()
             };
-            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+                D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
             let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).unwrap();
             (root, pso)
@@ -582,7 +616,10 @@ fn bench_indirect_merged() {
         let mut target: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -591,7 +628,10 @@ fn bench_indirect_merged() {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                     ..Default::default()
                 },
@@ -602,7 +642,11 @@ fn bench_indirect_merged() {
             .unwrap();
         let target = target.unwrap();
         let rtvs: ID3D12DescriptorHeap = device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
             .unwrap();
         let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
         device.CreateRenderTargetView(&target, None, rtv);
@@ -614,11 +658,17 @@ fn bench_indirect_merged() {
         let (shared, shared_ptr) = host.shared_buffer(bytes).unwrap();
         for i in 0..DRAWS as usize {
             let words = [i as u32, 3u32, 1, 0, 0, 0, 0, 0];
-            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), shared_ptr.add(i * STEP as usize), 32);
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u8>(),
+                shared_ptr.add(i * STEP as usize),
+                32,
+            );
         }
         let card = host.uav_buffer(bytes).unwrap();
 
-        let signature = |arguments: &[D3D12_INDIRECT_ARGUMENT_DESC], root: Option<&ID3D12RootSignature>| -> ID3D12CommandSignature {
+        let signature = |arguments: &[D3D12_INDIRECT_ARGUMENT_DESC],
+                         root: Option<&ID3D12RootSignature>|
+         -> ID3D12CommandSignature {
             let desc = D3D12_COMMAND_SIGNATURE_DESC {
                 ByteStride: STEP,
                 NumArgumentDescs: arguments.len() as u32,
@@ -626,14 +676,23 @@ fn bench_indirect_merged() {
                 NodeMask: 0,
             };
             let mut sig: Option<ID3D12CommandSignature> = None;
-            device.CreateCommandSignature(&desc, root, &mut sig).unwrap();
+            device
+                .CreateCommandSignature(&desc, root, &mut sig)
+                .unwrap();
             sig.unwrap()
         };
-        let draw = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, ..Default::default() };
+        let draw = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+            ..Default::default()
+        };
         let constant = D3D12_INDIRECT_ARGUMENT_DESC {
             Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
             Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 { RootParameterIndex: 0, DestOffsetIn32BitValues: 0, Num32BitValuesToSet: 1 },
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: 0,
+                    DestOffsetIn32BitValues: 0,
+                    Num32BitValuesToSet: 1,
+                },
             },
         };
         // The draw alone (its record after the constant's word), and the
@@ -644,14 +703,24 @@ fn bench_indirect_merged() {
         let stamps: ID3D12QueryHeap = {
             let mut heap: Option<ID3D12QueryHeap> = None;
             device
-                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut heap)
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut heap,
+                )
                 .unwrap();
             heap.unwrap()
         };
         let mut back: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -659,7 +728,10 @@ fn bench_indirect_merged() {
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     ..Default::default()
                 },
@@ -676,9 +748,21 @@ fn bench_indirect_merged() {
             let recording = std::time::Instant::now();
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.RSSetViewports(&[D3D12_VIEWPORT { Width: 256.0, Height: 256.0, MaxDepth: 1.0, ..Default::default() }]);
-            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 256, bottom: 256 }]);
-            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: 256.0,
+                Height: 256.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: 256,
+                bottom: 256,
+            }]);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
             record(&list);
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
             list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
@@ -719,9 +803,18 @@ fn bench_indirect_merged() {
             ("all in one, card", Way::Plain(DRAWS, true)),
             ("constant set, 1 a call, card", Way::ConstantSet(true)),
             ("constant set, 1 a call, shared", Way::ConstantSet(false)),
-            ("constant carried, 8 a call, card", Way::ConstantCarried(8, true)),
-            ("constant carried, 32 a call, card", Way::ConstantCarried(32, true)),
-            ("constant carried, 32 a call, shared", Way::ConstantCarried(32, false)),
+            (
+                "constant carried, 8 a call, card",
+                Way::ConstantCarried(8, true),
+            ),
+            (
+                "constant carried, 32 a call, card",
+                Way::ConstantCarried(32, true),
+            ),
+            (
+                "constant carried, 32 a call, shared",
+                Way::ConstantCarried(32, false),
+            ),
         ];
         let frame = |l: &ID3D12GraphicsCommandList, way: Way| {
             let records = |in_card: bool| if in_card { &card } else { &shared };
@@ -737,7 +830,14 @@ fn bench_indirect_merged() {
                     l.SetGraphicsRootSignature(&plain_root);
                     l.SetPipelineState(&plain);
                     for first in (0..DRAWS).step_by(each as usize) {
-                        l.ExecuteIndirect(&draws, each.min(DRAWS - first), records(in_card), u64::from(first * STEP + 4), None, 0);
+                        l.ExecuteIndirect(
+                            &draws,
+                            each.min(DRAWS - first),
+                            records(in_card),
+                            u64::from(first * STEP + 4),
+                            None,
+                            0,
+                        );
                     }
                 }
                 Way::ConstantSet(in_card) => {
@@ -745,14 +845,28 @@ fn bench_indirect_merged() {
                     l.SetPipelineState(&with_constant);
                     for i in 0..DRAWS {
                         l.SetGraphicsRoot32BitConstant(0, i, 0);
-                        l.ExecuteIndirect(&draws, 1, records(in_card), u64::from(i * STEP + 4), None, 0);
+                        l.ExecuteIndirect(
+                            &draws,
+                            1,
+                            records(in_card),
+                            u64::from(i * STEP + 4),
+                            None,
+                            0,
+                        );
                     }
                 }
                 Way::ConstantCarried(each, in_card) => {
                     l.SetGraphicsRootSignature(&constant_root);
                     l.SetPipelineState(&with_constant);
                     for first in (0..DRAWS).step_by(each as usize) {
-                        l.ExecuteIndirect(&constant_draws, each.min(DRAWS - first), records(in_card), u64::from(first * STEP), None, 0);
+                        l.ExecuteIndirect(
+                            &constant_draws,
+                            each.min(DRAWS - first),
+                            records(in_card),
+                            u64::from(first * STEP),
+                            None,
+                            0,
+                        );
                     }
                 }
             }
@@ -772,7 +886,9 @@ fn bench_indirect_merged() {
             x.sort_by(f64::total_cmp);
             (x[x.len() / 2], x[0])
         };
-        eprintln!("indirect draws by how they are issued: {DRAWS} draws a frame, {RUNS} frames each");
+        eprintln!(
+            "indirect draws by how they are issued: {DRAWS} draws a frame, {RUNS} frames each"
+        );
         for (i, (name, _)) in cases.iter().enumerate() {
             let (gpu, least) = of(&times[i], 0);
             eprintln!(
@@ -816,30 +932,60 @@ fn bench_draw_interruptions() {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names outlive the call.
         unsafe {
-            D3DCompile(source.as_ptr().cast(), source.len(), s!("bench"), None, None, PCSTR(entry.as_ptr().cast()), PCSTR(target.as_ptr().cast()), 0, 0, &mut code, None).unwrap();
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                s!("bench"),
+                None,
+                None,
+                PCSTR(entry.as_ptr().cast()),
+                PCSTR(target.as_ptr().cast()),
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .unwrap();
             let code = code.unwrap();
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec()
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
+                .to_vec()
         }
     };
     // SAFETY: plain D3D12 object creation with valid descriptions; the
     // objects outlive every list recorded and run below.
     unsafe {
         let queue: ID3D12CommandQueue = device
-            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
             .unwrap();
-        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap();
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .unwrap();
         list.Close().unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let event = CreateEventW(None, false, false, None).unwrap();
         let frequency = queue.GetTimestampFrequency().unwrap() as f64;
 
-        let (vs, ps) = (compile_from(SHADERS, "vs", "vs_5_1"), compile_from(SHADERS, "ps", "ps_5_1"));
+        let (vs, ps) = (
+            compile_from(SHADERS, "vs", "vs_5_1"),
+            compile_from(SHADERS, "ps", "ps_5_1"),
+        );
         let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs).unwrap();
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
-            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
-            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs.as_ptr().cast(),
+                BytecodeLength: vs.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ps.as_ptr().cast(),
+                BytecodeLength: ps.len(),
+            },
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
@@ -849,10 +995,14 @@ fn bench_draw_interruptions() {
             },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             ..Default::default()
         };
-        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).unwrap();
         let cs = compile_from(TOUCH_CS, "main", "cs_5_1");
@@ -860,7 +1010,10 @@ fn bench_draw_interruptions() {
         let touch: ID3D12PipelineState = device
             .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&touch_root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs.as_ptr().cast(),
+                    BytecodeLength: cs.len(),
+                },
                 ..Default::default()
             })
             .unwrap();
@@ -871,7 +1024,10 @@ fn bench_draw_interruptions() {
         let mut target: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -880,7 +1036,10 @@ fn bench_draw_interruptions() {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                     ..Default::default()
                 },
@@ -891,7 +1050,11 @@ fn bench_draw_interruptions() {
             .unwrap();
         let target = target.unwrap();
         let rtvs: ID3D12DescriptorHeap = device
-            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
             .unwrap();
         let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
         device.CreateRenderTargetView(&target, None, rtv);
@@ -900,14 +1063,24 @@ fn bench_draw_interruptions() {
         let stamps: ID3D12QueryHeap = {
             let mut heap: Option<ID3D12QueryHeap> = None;
             device
-                .CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: DRAWS + 2, NodeMask: 0 }, &mut heap)
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: DRAWS + 2,
+                        NodeMask: 0,
+                    },
+                    &mut heap,
+                )
                 .unwrap();
             heap.unwrap()
         };
         let mut back: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_READBACK,
+                    ..Default::default()
+                },
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -915,7 +1088,10 @@ fn bench_draw_interruptions() {
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
                     Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     ..Default::default()
                 },
@@ -945,9 +1121,21 @@ fn bench_draw_interruptions() {
             ("a timestamp behind every draw", Between::Stamp, 1),
             ("a dispatch behind every draw", Between::Dispatch, 1),
             ("a dispatch behind every 8th", Between::Dispatch, 8),
-            ("wait, dispatch, wait behind every draw", Between::WaitDispatchWait, 1),
-            ("wait, dispatch, wait behind every 8th", Between::WaitDispatchWait, 8),
-            ("wait, dispatch, wait behind every 32nd", Between::WaitDispatchWait, 32),
+            (
+                "wait, dispatch, wait behind every draw",
+                Between::WaitDispatchWait,
+                1,
+            ),
+            (
+                "wait, dispatch, wait behind every 8th",
+                Between::WaitDispatchWait,
+                8,
+            ),
+            (
+                "wait, dispatch, wait behind every 32nd",
+                Between::WaitDispatchWait,
+                32,
+            ),
         ];
         let mut submitted = 0u64;
         let mut run = |between: Between, every: u32| -> [f64; 2] {
@@ -955,9 +1143,21 @@ fn bench_draw_interruptions() {
             list.Reset(&allocator, None).unwrap();
             list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.RSSetViewports(&[D3D12_VIEWPORT { Width: 256.0, Height: 256.0, MaxDepth: 1.0, ..Default::default() }]);
-            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 256, bottom: 256 }]);
-            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: 256.0,
+                Height: 256.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: 256,
+                bottom: 256,
+            }]);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
             list.SetGraphicsRootSignature(&root);
             list.SetPipelineState(&pso);
             list.SetComputeRootSignature(&touch_root);

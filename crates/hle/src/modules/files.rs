@@ -274,7 +274,11 @@ fn wide_path(path: *const u16) -> Option<(Vec<u16>, Wide)> {
     }
     // SAFETY: a NUL-terminated path.
     let len = unsafe { (0..).take_while(|&i| *path.add(i) != 0).count() };
-    Some((unsafe { std::slice::from_raw_parts(path, len) }.to_vec(), wide(path)))
+    // SAFETY: The previous scan found the terminator, so the caller's path is readable for len bytes.
+    Some((
+        unsafe { std::slice::from_raw_parts(path, len) }.to_vec(),
+        wide(path),
+    ))
 }
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
@@ -509,8 +513,7 @@ pub extern "system" fn GetDiskFreeSpaceW(
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
     let Some((original, p)) = wide_path(path) else {
         return host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
-            path,
-            data,
+            path, data,
         );
     };
     let log = interesting(&original);
@@ -529,7 +532,11 @@ pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Ha
     );
     if log {
         log_listing_result("FindFirstFileW", handle, data);
-        remember_interesting(handle, "FindFirstFileW", &String::from_utf16_lossy(&original));
+        remember_interesting(
+            handle,
+            "FindFirstFileW",
+            &String::from_utf16_lossy(&original),
+        );
     }
     handle
 }
@@ -570,7 +577,11 @@ pub extern "system" fn FindFirstFileExW(
     );
     if log {
         log_listing_result("FindFirstFileExW", handle, data);
-        remember_interesting(handle, "FindFirstFileExW", &String::from_utf16_lossy(&original));
+        remember_interesting(
+            handle,
+            "FindFirstFileExW",
+            &String::from_utf16_lossy(&original),
+        );
     }
     handle
 }
@@ -595,8 +606,9 @@ fn log_listing_result(op: &str, handle: Handle, data: *mut c_void) {
 }
 
 /// Handles of interesting listings, with what started them.
-static INTERESTING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, String>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static INTERESTING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 fn remember_interesting(handle: Handle, op: &str, pattern: &str) {
     // INVALID_HANDLE_VALUE is a handle of -1: not a listing.
@@ -617,20 +629,19 @@ pub extern "system" fn FindNextFileW(handle: Handle, data: *mut c_void) -> i32 {
     else {
         // Not a listing we logged: nothing to keep.
         let result = host!("kernel32.dll", "FindNextFileW": extern "system" fn(Handle, *mut c_void) -> i32)(
-            handle,
-            data,
+            handle, data,
         );
         return result;
     };
     let result = host!("kernel32.dll", "FindNextFileW": extern "system" fn(Handle, *mut c_void) -> i32)(
-        handle,
-        data,
+        handle, data,
     );
     tracing::debug!(
         op = "FindNextFileW",
         caller = %caller(),
         starts = %tag,
         found = result != 0,
+        // SAFETY: GetLastError reads only the calling thread's error state.
         error = format_args!("{:#010x}", unsafe { windows_sys::Win32::Foundation::GetLastError() }),
         name = %found_name(data),
         "listing result"
@@ -719,13 +730,23 @@ pub extern "system" fn ReadFile(
     // refresh that guards its blocks before it does will not see it.
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::info!(len, "ReadFile: a read of the title's goes on after the call"));
+        ONCE.call_once(|| {
+            tracing::info!(
+                len,
+                "ReadFile: a read of the title's goes on after the call"
+            )
+        });
     }
     if done == 0 && error == windows_sys::Win32::Foundation::ERROR_NOACCESS {
         static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
-            tracing::warn!(n, buffer = format_args!("{buffer:p}"), len, "ReadFile: the title's buffer could not be written");
+            tracing::warn!(
+                n,
+                buffer = format_args!("{buffer:p}"),
+                len,
+                "ReadFile: the title's buffer could not be written"
+            );
         }
     }
     drop(writing);
@@ -954,7 +975,10 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let (mut out, mut n) = ([0u8; 10], 0);
         let handle = file.as_raw_handle().cast();
-        assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
+        assert_ne!(
+            ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()),
+            0
+        );
         assert_eq!((&out, n), (b"0123456789", 10));
     }
 
@@ -963,7 +987,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data.bin");
         // Over two chunks, and not a whole number of 3-byte items.
-        let bytes: Vec<u8> = (0..(5 << 19) + 1).map(|i| (i * 7 + i / 251) as u8).collect();
+        let bytes: Vec<u8> = (0..(5 << 19) + 1)
+            .map(|i| (i * 7 + i / 251) as u8)
+            .collect();
         std::fs::write(&path, &bytes).unwrap();
         let fclose = host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32);
         let open = || {
@@ -977,8 +1003,15 @@ mod tests {
         let mut out = vec![0xaau8; bytes.len() + 64];
         let items = fread(out.as_mut_ptr(), 3, out.len() / 3, f);
         assert_eq!(items, bytes.len() / 3);
-        assert_eq!(&out[..bytes.len()], &bytes[..], "the partial last item's bytes too");
-        assert!(out[bytes.len()..].iter().all(|&b| b == 0xaa), "nothing past what was read");
+        assert_eq!(
+            &out[..bytes.len()],
+            &bytes[..],
+            "the partial last item's bytes too"
+        );
+        assert!(
+            out[bytes.len()..].iter().all(|&b| b == 0xaa),
+            "nothing past what was read"
+        );
         fclose(f);
 
         // Exact reads continue where the last one stopped.

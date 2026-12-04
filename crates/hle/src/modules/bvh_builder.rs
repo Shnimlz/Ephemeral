@@ -133,6 +133,7 @@ struct RealExports {
 
 // SAFETY: function pointers into a permanently mapped module image.
 unsafe impl Send for RealExports {}
+// SAFETY: The exports are immutable function addresses in a module retained for the process.
 unsafe impl Sync for RealExports {}
 
 fn real_exports() -> Option<&'static RealExports> {
@@ -395,6 +396,7 @@ fn dispatch_prebuild_info(
     } else if !inputs.is_null() {
         // SAFETY: caller passes valid input and optional stream pointers.
         let guest_inputs = unsafe { *inputs };
+        // SAFETY: For a non-null stream descriptor the caller provides a readable descriptor of this type.
         let stream_opt = (!stream_desc.is_null()).then(|| unsafe { *stream_desc });
         let info = fallback_prebuild_info(&guest_inputs, stream_opt.as_ref());
         // SAFETY: non-null output pointer.
@@ -671,9 +673,25 @@ mod tests {
         assert_eq!(MOCK_BUILD_CALLS.load(Ordering::Relaxed), b0 + 1);
 
         let c0 = MOCK_COPY_CALLS.load(Ordering::Relaxed);
-        dispatch_copy_as(true, Some(mock_copy), this, std::ptr::null(), 0x100, 0x200, 0);
+        dispatch_copy_as(
+            true,
+            Some(mock_copy),
+            this,
+            std::ptr::null(),
+            0x100,
+            0x200,
+            0,
+        );
         assert_eq!(MOCK_COPY_CALLS.load(Ordering::Relaxed), c0);
-        dispatch_copy_as(false, Some(mock_copy), this, std::ptr::null(), 0x100, 0x200, 0);
+        dispatch_copy_as(
+            false,
+            Some(mock_copy),
+            this,
+            std::ptr::null(),
+            0x100,
+            0x200,
+            0,
+        );
         assert_eq!(MOCK_COPY_CALLS.load(Ordering::Relaxed), c0 + 1);
 
         let r0 = MOCK_REHYDRATE_CALLS.load(Ordering::Relaxed);

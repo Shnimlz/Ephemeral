@@ -87,50 +87,52 @@ mod container;
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
-#[cfg(all(test, windows))]
-mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(all(test, windows))]
+mod intersect_tests;
 mod lds;
 mod lower;
+mod mesh_vs;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
-mod mesh_vs;
 pub use mesh_vs::mesh_vertex_shader;
 pub use shader::{SLOT_MESH_INDICES, SLOT_MESH_VERTICES};
+#[cfg(all(test, windows))]
+mod probe_tests;
 mod sampler;
 mod shader;
+#[cfg(all(test, windows))]
+mod size_tests;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
-mod probe_tests;
-#[cfg(all(test, windows))]
-mod size_tests;
-#[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
+mod wave;
 #[cfg(all(test, windows))]
 mod wave64_tests;
-mod wave;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use sampler::StaticSampler;
 pub use lower::{
     host_barycentrics, host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna,
     with_pixel_mask,
 };
 pub use rect::{barycentric_gs, needs_barycentric_gs, rect_list_gs};
+pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -185,10 +187,16 @@ pub fn helper_own() -> bool {
 /// does).
 pub fn group_sync() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("EPHEMERAL_GROUP_SYNC").ok().as_deref().map(str::trim) {
-        Some("0") => 0,
-        Some("1") => 1,
-        _ => 2,
+    *MODE.get_or_init(|| {
+        match std::env::var("EPHEMERAL_GROUP_SYNC")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") => 0,
+            Some("1") => 1,
+            _ => 2,
+        }
     })
 }
 
@@ -249,8 +257,9 @@ pub fn rt_miss() -> bool {
 /// translation: the shader cache keys those programs on it.
 pub fn occludes_shadow_rays(container: &[u8]) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rt_miss() && std::env::var_os("EPHEMERAL_SHADOW_RAYS_LIT").is_none_or(|v| v != "1"))
-        && lower::intersect::occlusion_program(container)
+    *ON.get_or_init(|| {
+        rt_miss() && std::env::var_os("EPHEMERAL_SHADOW_RAYS_LIT").is_none_or(|v| v != "1")
+    }) && lower::intersect::occlusion_program(container)
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -297,7 +306,7 @@ thread_local! {
 
 /// Runs `f` with `shader_opt()` overridden to `passes` on the current thread
 /// (tests only; restores the previous override on unwind).
-#[cfg(test)]
+#[cfg(all(windows, test))]
 pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<u32>);
     impl Drop for Reset {
@@ -372,7 +381,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("EPHEMERAL_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("EPHEMERAL_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in env!("EPHEMERAL_SHADER_SWITCHES")
+        .split(',')
+        .filter(|n| !n.is_empty())
+    {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -545,7 +557,9 @@ impl Drop for MeshComputeScope {
 }
 
 /// Translates mesh output into raw vertex and index UAVs.
-pub fn translate_mesh_as_compute(container: &[u8]) -> Result<(HostShader, MeshAsCompute), ShaderError> {
+pub fn translate_mesh_as_compute(
+    container: &[u8],
+) -> Result<(HostShader, MeshAsCompute), ShaderError> {
     let _restore = MeshComputeScope;
     MESH_COMPUTE.set(true);
     let shader = translate(container)?;
@@ -635,7 +649,9 @@ pub fn emit(
             Ok(()) => true,
             Err((offset, what)) => {
                 if why {
-                    eprintln!("WAVE64-RETRY local waves: not the allocation idiom at {offset:#x}: {what}");
+                    eprintln!(
+                        "WAVE64-RETRY local waves: not the allocation idiom at {offset:#x}: {what}"
+                    );
                 }
                 false
             }
@@ -655,9 +671,15 @@ pub fn emit(
                     eprintln!("WAVE64-RETRY a form not tried, {what}: {e}");
                 }
             };
-            let st = structure::structure(&p).inspect_err(|e| said("its structure", e)).ok()?;
-            let io = io::raise(&p, native).inspect_err(|e| said("its inputs and outputs", e)).ok()?;
-            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).inspect_err(|e| said("its resources", e)).ok()?;
+            let st = structure::structure(&p)
+                .inspect_err(|e| said("its structure", e))
+                .ok()?;
+            let io = io::raise(&p, native)
+                .inspect_err(|e| said("its inputs and outputs", e))
+                .ok()?;
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .inspect_err(|e| said("its resources", e))
+                .ok()?;
             Some((p, st, io, res))
         };
         let forms = [
@@ -672,16 +694,19 @@ pub fn emit(
         // loop counted by one runs to the iteration limit (the title's
         // `InstanceCullingCS_Tree_BatchCull`: a dispatch of a few groups took the card
         // milliseconds). `EPHEMERAL_WAVE_EARLY_OUTS=0`: not tried.
-        let early = std::env::var_os("EPHEMERAL_WAVE_EARLY_OUTS").is_none_or(|v| v != "0").then(|| {
-            let outs: std::collections::HashSet<usize> = ir::early_outs(p).into_iter().collect();
-            if outs.is_empty() {
-                return None;
-            }
-            let st = structure::structure_wide(p, &outs).ok()?;
-            let io = io::raise(p, native).ok()?;
-            let res = resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
-            Some((st, io, res))
-        });
+        let early = std::env::var_os("EPHEMERAL_WAVE_EARLY_OUTS")
+            .is_none_or(|v| v != "0")
+            .then(|| {
+                let outs: std::collections::HashSet<usize> =
+                    ir::early_outs(p).into_iter().collect();
+                if outs.is_empty() {
+                    return None;
+                }
+                let st = structure::structure_wide(p, &outs).ok()?;
+                let io = io::raise(p, native).ok()?;
+                let res = resource::track(p, &native.layout, native.stage, Some(&st)).ok()?;
+                Some((st, io, res))
+            });
         let early = early.flatten();
         // Only the skips around the code that needs every lane left out, before every pure skip
         // of the program is ([`ir::without_some_skips`]): the program without its early-outs
@@ -694,7 +719,8 @@ pub fn emit(
         // changed), and a skip that stays is taken lane by lane as before, around code with no
         // meeting of the host waves in it. `EPHEMERAL_WAVE_SELECTIVE_SKIPS=0`: not tried (on by
         // default).
-        let selective_on = std::env::var_os("EPHEMERAL_WAVE_SELECTIVE_SKIPS").is_none_or(|v| v != "0");
+        let selective_on =
+            std::env::var_os("EPHEMERAL_WAVE_SELECTIVE_SKIPS").is_none_or(|v| v != "0");
         // In the forms whose host waves exchange (the ones above without early-outs) a console
         // wave none of whose lanes is left still walks the whole body with EXEC clear, its two
         // host waves meeting at every exchange. Where a thread group is that one console wave
@@ -709,9 +735,13 @@ pub fn emit(
         // early-outs, which follows if it does not translate.
         // `EPHEMERAL_WAVE_EARLY_OUTS_EXCHANGE=0`: not tried (on by default).
         let one_wave = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
-        let outs_on = one_wave && std::env::var_os("EPHEMERAL_WAVE_EARLY_OUTS_EXCHANGE").is_none_or(|v| v != "0");
-        let all_outs: std::collections::HashSet<usize> =
-            if outs_on { ir::early_outs(p).into_iter().collect() } else { Default::default() };
+        let outs_on = one_wave
+            && std::env::var_os("EPHEMERAL_WAVE_EARLY_OUTS_EXCHANGE").is_none_or(|v| v != "0");
+        let all_outs: std::collections::HashSet<usize> = if outs_on {
+            ir::early_outs(p).into_iter().collect()
+        } else {
+            Default::default()
+        };
         let by_wave = |name: &str, deep: bool, skips: Option<&std::collections::HashSet<usize>>| {
             if all_outs.is_empty() {
                 return None;
@@ -734,7 +764,9 @@ pub fn emit(
                 let all = lower::all_lane_blocks(&st)?;
                 let mut bad = Vec::new();
                 for &b in &outs {
-                    if !all.get(b).copied().unwrap_or(false) || !lower::scalar_branches_around(&st, &[b])?.is_empty() {
+                    if !all.get(b).copied().unwrap_or(false)
+                        || !lower::scalar_branches_around(&st, &[b])?.is_empty()
+                    {
                         bad.push(b);
                     }
                 }
@@ -757,13 +789,22 @@ pub fn emit(
             };
             report(&name, &again);
             if why && done(&again) {
-                eprintln!("WAVE64-OUTS {name}: {} of {} early-outs taken by the console wave", outs.len(), all_outs.len());
+                eprintln!(
+                    "WAVE64-OUTS {name}: {} of {} early-outs taken by the console wave",
+                    outs.len(),
+                    all_outs.len()
+                );
             }
             done(&again).then_some(again)
         };
         let selective = |deep: bool, base: &structure::Structured, needs: &[usize]| {
-            let name = if deep { "without skips where needed, scalars followed" } else { "without skips where needed" };
-            let skips: std::collections::HashSet<usize> = ir::pure_skips(p, deep).into_iter().collect();
+            let name = if deep {
+                "without skips where needed, scalars followed"
+            } else {
+                "without skips where needed"
+            };
+            let skips: std::collections::HashSet<usize> =
+                ir::pure_skips(p, deep).into_iter().collect();
             let kept = std::collections::HashSet::new();
             let mut chosen = std::collections::HashSet::new();
             let mut around = lower::lane_branches_around(base, needs)?;
@@ -773,7 +814,11 @@ pub fn emit(
                 // (all of them: that is the form without skips, which comes next)
                 if chosen.len() == before || chosen.len() == skips.len() {
                     if why {
-                        eprintln!("WAVE64-RETRY {name}: stopped with {} of {} skips left out", before, skips.len());
+                        eprintln!(
+                            "WAVE64-RETRY {name}: stopped with {} of {} skips left out",
+                            before,
+                            skips.len()
+                        );
                     }
                     return None;
                 }
@@ -791,7 +836,9 @@ pub fn emit(
                         // lane for them leaves out, here and in the form without skips
                         let all = form(ir::without_skips(p, deep));
                         let under = lower::under_lane_branches(&q, &st);
-                        let before = all.as_ref().and_then(|f| lower::under_lane_branches(&f.0, &f.1));
+                        let before = all
+                            .as_ref()
+                            .and_then(|f| lower::under_lane_branches(&f.0, &f.1));
                         eprintln!(
                             "WAVE64-SELECTIVE {name}: {} of {} skips left out; instructions under per-lane branches {:?} (without skips {:?})",
                             chosen.len(),
@@ -817,7 +864,11 @@ pub fn emit(
             }
             if f.is_some() {
                 let none = std::collections::HashSet::new();
-                if let Some(again) = by_wave(if i == 0 { "" } else { name }, false, (i == 0).then_some(&none)) {
+                if let Some(again) = by_wave(
+                    if i == 0 { "" } else { name },
+                    false,
+                    (i == 0).then_some(&none),
+                ) {
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -839,10 +890,25 @@ pub fn emit(
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
         // (or for this program alone: [`with_wide_first`])
-        let wide_on = std::env::var_os("EPHEMERAL_WAVE_WIDE").is_some_and(|v| v == "1") || WIDE_FIRST.get();
+        let wide_on =
+            std::env::var_os("EPHEMERAL_WAVE_WIDE").is_some_and(|v| v == "1") || WIDE_FIRST.get();
         let wide_form = |deep: Option<&ir::Program>| {
-            let bases = [deep, forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
-            let again = widen(c, native, bases.into_iter().flatten().next().expect("the program itself"), why);
+            let bases = [
+                deep,
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            let again = widen(
+                c,
+                native,
+                bases
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .expect("the program itself"),
+                why,
+            );
             report("wave-wide branches", &again);
             again
         };
@@ -855,7 +921,8 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`EPHEMERAL_WAVE_DEEP_SKIPS=0` and `EPHEMERAL_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("EPHEMERAL_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep_on =
+                    std::env::var_os("EPHEMERAL_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
                 // (first only those around the code that needs every lane, as above)
                 if deep_on && selective_on {
                     let base = forms[0].1.as_ref().map_or(st, |f| &f.1);
@@ -863,7 +930,11 @@ pub fn emit(
                         return again.map(|(shader, _)| shader);
                     }
                 }
-                let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+                let deep = if deep_on {
+                    form(ir::without_skips(p, true))
+                } else {
+                    None
+                };
                 if deep.is_some()
                     && let Some(again) = by_wave("without skips, scalars followed", true, None)
                 {
@@ -896,7 +967,13 @@ pub fn emit(
                 && idiom(p, st) == exact
             {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(&format!("local waves ({}), early-outs by the wave", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                report(
+                    &format!(
+                        "local waves ({}), early-outs by the wave",
+                        if exact { "idiom" } else { "APPROXIMATE" }
+                    ),
+                    &local,
+                );
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -906,7 +983,13 @@ pub fn emit(
                     && idiom(p, st) == exact
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                    report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
+                    report(
+                        &format!(
+                            "local waves ({}), {name}",
+                            if exact { "idiom" } else { "APPROXIMATE" }
+                        ),
+                        &local,
+                    );
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
@@ -914,7 +997,14 @@ pub fn emit(
             }
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
+                report(
+                    if exact {
+                        "local waves (idiom)"
+                    } else {
+                        "local waves (APPROXIMATE)"
+                    },
+                    &local,
+                );
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
@@ -924,16 +1014,24 @@ pub fn emit(
             // Last: every mask and lane read per host wave.
             if !strict {
                 if let Some((st, io, res)) = &early {
-                    let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                    report("local waves (APPROXIMATE, any mask), early-outs by the wave", &local);
+                    let local =
+                        lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                    report(
+                        "local waves (APPROXIMATE, any mask), early-outs by the wave",
+                        &local,
+                    );
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
                 }
                 for (name, f) in &forms {
                     if let Some((p, st, io, res)) = f {
-                        let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
-                        report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
+                        let local =
+                            lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
+                        report(
+                            &format!("local waves (APPROXIMATE, any mask), {name}"),
+                            &local,
+                        );
                         if done(&local) {
                             return local.map(|(shader, _)| shader);
                         }
@@ -951,10 +1049,15 @@ pub fn emit(
         // group barrier it adds now stands behind decisions the two host waves take as one
         // ([`widen`]). Not before the forms above: the programs they take keep their
         // translation.
-        let wide_last = !wide_on && std::env::var_os("EPHEMERAL_WAVE_WIDE").is_none_or(|v| v != "0");
+        let wide_last =
+            !wide_on && std::env::var_os("EPHEMERAL_WAVE_WIDE").is_none_or(|v| v != "0");
         if wide_last && matches!(&original, Ok((_, Some(64)))) {
             let deep_on = std::env::var_os("EPHEMERAL_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+            let deep = if deep_on {
+                form(ir::without_skips(p, true))
+            } else {
+                None
+            };
             let again = wide_form(deep.as_ref().map(|f| &f.0));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -970,7 +1073,12 @@ pub fn emit(
                 && what == lower::LANE_MASK
                 && std::env::var_os("EPHEMERAL_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("EPHEMERAL_WAVE_WHY").is_some());
+            let again = widen(
+                c,
+                native,
+                p,
+                std::env::var_os("EPHEMERAL_WAVE_WHY").is_some(),
+            );
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1059,7 +1167,8 @@ fn widen_from(
         if !stuck {
             if r.is_ok() && !meets.is_empty() {
                 // (a meeting in a block that could not be named, or an indirect exit: not known)
-                let around = lower::scalar_branches_around(&st, &meets).filter(|_| !meets.contains(&usize::MAX));
+                let around = lower::scalar_branches_around(&st, &meets)
+                    .filter(|_| !meets.contains(&usize::MAX));
                 let Some(around) = around else {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -1073,7 +1182,11 @@ fn widen_from(
                 }
             }
             if why {
-                eprintln!("WAVE64-WIDE {} branches taken wave-wide, {} scalar branches agreed on", wide.len(), agreed.len());
+                eprintln!(
+                    "WAVE64-WIDE {} branches taken wave-wide, {} scalar branches agreed on",
+                    wide.len(),
+                    agreed.len()
+                );
             }
             return r;
         }
@@ -1084,7 +1197,10 @@ fn widen_from(
             .collect();
         if more.is_empty() {
             if why {
-                eprintln!("WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be", wide.len());
+                eprintln!(
+                    "WAVE64-WIDE stopped with {} branches wave-wide: a branch around it cannot be",
+                    wide.len()
+                );
             }
             return r;
         }
@@ -1180,7 +1296,11 @@ fn emit_program(
         MESH_LAYOUT.set(Some(layout));
     }
     let shader = HostShader {
-        stage: if l.mesh_cs.is_some() { HwStage::Cs } else { native.stage },
+        stage: if l.mesh_cs.is_some() {
+            HwStage::Cs
+        } else {
+            native.stage
+        },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1250,7 +1370,9 @@ fn vertex_output_interpolation(
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed(
+                "invalid vertex output interpolation",
+            ));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
@@ -1360,6 +1482,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1412,7 +1535,7 @@ mod tests {
             let [w0, w1] = p2(dst_high, omod, clamp);
             let words = [
                 0x7E06_0301u32, // v_mov_b32 v3, v1
-                0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+                0xC808_0000,    // v_interp_p1_f32 v2, v0, attr0.x
                 w0,
                 w1, // v_interp_p2_f16 v3, attr0, v1, v2
                 0xF800_180F,
@@ -1497,8 +1620,14 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("128")), super::bitcode::opt::EXT_FOLD);
         assert_eq!(parse_shader_opt(Some("256")), super::bitcode::opt::MEM_FWD);
         assert_eq!(parse_shader_opt(Some("512")), super::bitcode::opt::LICM);
-        assert_eq!(parse_shader_opt(Some("1024")), super::bitcode::opt::BARRIERS);
-        assert_eq!(parse_shader_opt(Some("2048")), super::bitcode::opt::SPEC_LICM);
+        assert_eq!(
+            parse_shader_opt(Some("1024")),
+            super::bitcode::opt::BARRIERS
+        );
+        assert_eq!(
+            parse_shader_opt(Some("2048")),
+            super::bitcode::opt::SPEC_LICM
+        );
         assert_eq!(
             parse_shader_opt(Some("4031")),
             all & !super::bitcode::opt::WIDE
@@ -1519,6 +1648,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
@@ -2048,6 +2178,7 @@ mod tests {
     }
 
     /// A pixel program of `words` with no user data.
+    #[cfg(windows)]
     fn emit_native(words: &[u32], input_addr: u32) -> NativeProgram {
         NativeProgram {
             stage: HwStage::Ps,
@@ -2082,19 +2213,16 @@ mod tests {
         // v2, v3: position x, y (input address: POS_X and POS_Y after the
         // two perspective barycentrics).
         let swizzle = |dst: u32, src: u32, pattern: u32| {
-            [
-                0xD800_0000 | 0x35 << 18 | 0x8000 | pattern,
-                dst << 24 | src,
-            ]
+            [0xD800_0000 | 0x35 << 18 | 0x8000 | pattern, dst << 24 | src]
         };
         let mut words = vec![0xBEFC_0380u32]; // s_mov_b32 m0, 0
         words.extend(swizzle(4, 2, 0xB1)); // lanes 1 0 3 2
         words.extend(swizzle(5, 3, 0x4E)); // lanes 2 3 0 1
         words.extend(swizzle(6, 2, 0xA0)); // lanes 0 0 2 2
         words.extend([
-            0x0808_0504,  // v_sub_f32 v4, v4, v2
-            0x080A_0705,  // v_sub_f32 v5, v5, v3
-            0x080C_0506,  // v_sub_f32 v6, v6, v2
+            0x0808_0504, // v_sub_f32 v4, v4, v2
+            0x080A_0705, // v_sub_f32 v5, v5, v3
+            0x080C_0506, // v_sub_f32 v6, v6, v2
             0xF800_180F,
             0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
             0xBF81_0000,
@@ -2169,8 +2297,16 @@ mod tests {
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
-            let lit: Vec<(usize, &[f32; 4])> = texels.iter().enumerate().filter(|t| t.1[2] != 0.0).collect();
-            assert!((20..240).contains(&lit.len()), "{label}: {} texels lit", lit.len());
+            let lit: Vec<(usize, &[f32; 4])> = texels
+                .iter()
+                .enumerate()
+                .filter(|t| t.1[2] != 0.0)
+                .collect();
+            assert!(
+                (20..240).contains(&lit.len()),
+                "{label}: {} texels lit",
+                lit.len()
+            );
             let bad: Vec<_> = lit
                 .iter()
                 .filter(|(n, t)| {
@@ -2179,7 +2315,13 @@ mod tests {
                     (t[0], t[1]) != (x, y)
                 })
                 .collect();
-            assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+            assert!(
+                bad.is_empty(),
+                "{label}: {} of {} texels: {:?}",
+                bad.len(),
+                lit.len(),
+                bad[0]
+            );
         }
     }
 
@@ -2272,11 +2414,23 @@ mod tests {
         let compute = triangle_mesh(TRIANGLE).unwrap();
         let layout = MESH_LAYOUT.take().unwrap();
         assert_eq!(compute.stage, HwStage::Cs);
-        assert_eq!((layout.max_vertices, layout.max_primitives, layout.vertex_dwords), (32, 32, 4));
+        assert_eq!(
+            (
+                layout.max_vertices,
+                layout.max_primitives,
+                layout.vertex_dwords
+            ),
+            (32, 32, 4)
+        );
         assert!(compute.root_uavs.contains(&SLOT_MESH_VERTICES));
         assert!(compute.root_uavs.contains(&SLOT_MESH_INDICES));
         let vertex = mesh_vertex_shader(&mesh.dxil, layout.vertex_dwords).unwrap();
-        assert!(Container::parse(&vertex).unwrap().part(FourCC::DXIL).is_some());
+        assert!(
+            Container::parse(&vertex)
+                .unwrap()
+                .part(FourCC::DXIL)
+                .is_some()
+        );
     }
 
     #[cfg(windows)]
@@ -2284,7 +2438,9 @@ mod tests {
     fn mesh_compute_triangle_draws_on_d3d12() {
         use super::host::Host;
         use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
 
         let host = Host::new(false).expect("D3D12 hardware adapter");
         let mesh = triangle_mesh(TRIANGLE).unwrap();
@@ -2305,8 +2461,12 @@ mod tests {
             half_views: Vec::new(),
         };
         let pixel = constant_color();
-        let compute_root = host.root_signature_for(&[(&compute, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
-        let graphics_root = host.root_signature_for(&[(&vertex, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
+        let compute_root = host
+            .root_signature_for(&[(&compute, D3D12_SHADER_VISIBILITY_ALL)])
+            .unwrap();
+        let graphics_root = host
+            .root_signature_for(&[(&vertex, D3D12_SHADER_VISIBILITY_VERTEX)])
+            .unwrap();
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -2314,7 +2474,9 @@ mod tests {
         let dev = &host.device;
         // SAFETY: plain D3D12 setup and one submission waited for.
         unsafe {
-            let cpso = host.compute_pipeline_with(&compute_root, &compute.dxil).unwrap();
+            let cpso = host
+                .compute_pipeline_with(&compute_root, &compute.dxil)
+                .unwrap();
             let mut gd = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&graphics_root),
                 VS: code(&vertex.dxil),
@@ -2322,7 +2484,10 @@ mod tests {
                 SampleMask: u32::MAX,
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 ..Default::default()
             };
             gd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2330,7 +2495,10 @@ mod tests {
             gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
             gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
             let gpso: ID3D12PipelineState = dev.CreateGraphicsPipelineState(&gd).unwrap();
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
             let tex = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 16,
@@ -2338,37 +2506,73 @@ mod tests {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 ..Default::default()
             };
             let mut rt: Option<ID3D12Resource> = None;
-            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &tex, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut rt).unwrap();
+            dev.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut rt,
+            )
+            .unwrap();
             let rt = rt.unwrap();
-            let rb_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let rb_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
             let rb_desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: 256 * 16,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 ..Default::default()
             };
             let mut rb: Option<ID3D12Resource> = None;
-            dev.CreateCommittedResource(&rb_heap, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+            dev.CreateCommittedResource(
+                &rb_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &rb_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .unwrap();
             let rb = rb.unwrap();
             let rtv_heap: ID3D12DescriptorHeap = dev
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
                 .unwrap();
             let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
             dev.CreateRenderTargetView(&rt, None, rtv);
             let queue: ID3D12CommandQueue = dev
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
                 .unwrap();
-            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
-            let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cpso).unwrap();
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let l: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &cpso)
+                .unwrap();
             let transition = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -2387,15 +2591,25 @@ mod tests {
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                 Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                 ..Default::default()
             };
             let scratch = || {
                 let mut resource: Option<ID3D12Resource> = None;
-                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut resource).unwrap();
+                dev.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut resource,
+                )
+                .unwrap();
                 resource.unwrap()
             };
             let vertices = scratch();
@@ -2419,27 +2633,51 @@ mod tests {
             l.SetGraphicsRoot32BitConstant(0, 0, 0);
             l.SetGraphicsRootUnorderedAccessView(1, indices.GetGPUVirtualAddress());
             l.SetGraphicsRootUnorderedAccessView(2, vertices.GetGPUVirtualAddress());
-            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() }]);
-            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 16 }]);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(
+                4,
+            ));
+            l.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: 16.0,
+                Height: 16.0,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            }]);
             l.OMSetRenderTargets(1, Some(&rtv), false, None);
             l.ClearRenderTargetView(rtv, &[0.0; 4], None);
             l.DrawInstanced(layout.max_primitives * 3, 1, 0, 0);
-            l.ResourceBarrier(&[transition(&rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.ResourceBarrier(&[transition(
+                &rt,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&rb),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 16, Height: 16, Depth: 1, RowPitch: 256 },
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 16,
+                            Height: 16,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
                     },
                 },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&rt),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
             };
             l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             l.Close().unwrap();
@@ -2448,13 +2686,19 @@ mod tests {
             queue.Signal(&fence, 1).unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
             while fence.GetCompletedValue() < 1 {
-                assert!(std::time::Instant::now() < deadline, "GPU fence did not complete");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "GPU fence did not complete"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let mut p = std::ptr::null_mut();
             rb.Map(0, None, Some(&mut p)).unwrap();
             let bytes = std::slice::from_raw_parts(p as *const u8, 256 * 16);
-            let drawn = (0..16).flat_map(|y| (0..16).map(move |x| y * 256 + x * 4)).filter(|&o| bytes[o] != 0).count();
+            let drawn = (0..16)
+                .flat_map(|y| (0..16).map(move |x| y * 256 + x * 4))
+                .filter(|&o| bytes[o] != 0)
+                .count();
             rb.Unmap(0, None);
             assert_eq!(drawn, 256, "the triangle covers {drawn} of 256 texels");
         }
@@ -2479,6 +2723,7 @@ mod tests {
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
             let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            assert!(!ms.dxil.is_empty(), "{prim:#x}");
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
                 v.validate(&mut ms.dxil.clone())
@@ -2622,8 +2867,7 @@ mod tests {
             let c = super::Container::parse(&bytes).unwrap();
             let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
             let st = crate::structure::structure(&p).unwrap();
-            let res =
-                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = crate::io::raise(&p, &native).unwrap();
             let out = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
             // dxil.dll, where there is one, checks PSV0 against the module.
@@ -2766,7 +3010,10 @@ mod tests {
                     slot: 1,
                 },
             ],
-            used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)],
+            used: vec![
+                table(crate::ResourceType::Srv, 0),
+                table(crate::ResourceType::Uav, 8),
+            ],
             io: crate::native::StageIo::Cs(crate::native::ComputeIo {
                 rsrc2: 5 << 1,
                 threads: [1, 1, 1],
@@ -2797,7 +3044,9 @@ mod tests {
         ) {
             v.validate(&mut dxil).unwrap();
         }
-        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Ok(host) = super::host::Host::new(true) else {
             eprintln!("no software adapter; the dispatch is skipped");
             return;
@@ -2816,9 +3065,15 @@ mod tests {
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
-        let data: Vec<u32> = (0..12u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
+        let data: Vec<u32> = (0..12u32)
+            .map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000)
+            .collect();
         let dword = |byte: u64| -> u32 {
-            if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 { data[(byte / 4) as usize] } else { 0 }
+            if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 {
+                data[(byte / 4) as usize]
+            } else {
+                0
+            }
         };
         for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
             let out = host
@@ -2844,8 +3099,15 @@ mod tests {
             for (&(_, n), start) in LOADS.iter().zip(starts) {
                 want.extend((0..u64::from(n)).map(|k| dword(start + 4 * k)));
             }
-            eprintln!("offsets {s0} and {s1}, four dwords a call: {wide}: {:x?}", &out[0][..28]);
-            assert_eq!(out[0][..28], want[..], "offsets {s0} and {s1}, four dwords a call: {wide}");
+            eprintln!(
+                "offsets {s0} and {s1}, four dwords a call: {wide}: {:x?}",
+                &out[0][..28]
+            );
+            assert_eq!(
+                out[0][..28],
+                want[..],
+                "offsets {s0} and {s1}, four dwords a call: {wide}"
+            );
         }
     }
 
@@ -2947,6 +3209,8 @@ mod tests {
             mesh_stride: 0,
         })
         .unwrap();
+        assert!(!l.dxil.is_empty());
+        #[cfg(windows)]
         let mut dxil = l.dxil;
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(
@@ -3144,7 +3408,11 @@ mod barycentric_tests {
         pixel_with_inputs(words, input_addr, &[element("TEXCOORD", 0, 0)])
     }
 
-    fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
+    fn pixel_with_inputs(
+        words: &[u32],
+        input_addr: u32,
+        inputs: &[container::SigElement],
+    ) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -3186,8 +3454,15 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(3);
         // v_interp_mov_f32 v3, p0, attr0.z followed by exp mrt0.
         let words = [0xC80E_0202, e0, e1, 0xBF81_0000];
-        let xy = container::SigElement { cols: 2, ..element("TEXCOORD", 0, 0) };
-        let zw = container::SigElement { col: 2, cols: 2, ..element("NORMAL", 0, 0) };
+        let xy = container::SigElement {
+            cols: 2,
+            ..element("TEXCOORD", 0, 0)
+        };
+        let zw = container::SigElement {
+            col: 2,
+            cols: 2,
+            ..element("NORMAL", 0, 0)
+        };
         let shader = pixel_with_inputs(&words, PERSP_CENTER, &[xy, zw]).unwrap();
         let c = Container::parse(&shader.dxil).unwrap();
         let psv = c.part(FourCC::PSV0).unwrap().data;
@@ -3206,18 +3481,21 @@ mod barycentric_tests {
     fn a_pixel_first_lane_loop_serves_helper_lanes() {
         let shader = pixel(
             &[
-                0xD765_0000, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+                0xD765_0000,
+                0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
                 0x7E02_0280, // v_mov_b32 v1, 0
                 0xBE97_037E, // s_mov_b32 s23, exec_lo
                 0x7E18_0500, // v_readfirstlane_b32 s12, v0
                 0x7D84_000C, // v_cmp_eq_u32 vcc, s12, v0
                 0xBE95_3C6A, // s_and_saveexec_b32 s21, vcc_lo
                 0xBF80_0000, // s_nop 0
-                0x7E02_02FF, 0x3F80_0000, // v_mov_b32 v1, 1.0
+                0x7E02_02FF,
+                0x3F80_0000, // v_mov_b32 v1, 1.0
                 0x897E_157E, // s_xor_b32 exec_lo, exec_lo, s21
                 0xBF89_FFF8, // s_cbranch_execnz loop
                 0xBEFE_0317, // s_mov_b32 exec_lo, s23
-                0xF800_180F, 0x0101_0101, // exp mrt0 v1 v1 v1 v1 done vm
+                0xF800_180F,
+                0x0101_0101, // exp mrt0 v1 v1 v1 v1 done vm
                 0xBF81_0000, // s_endpgm
             ],
             0,
@@ -3356,10 +3634,20 @@ mod barycentric_tests {
             .filter(|e| super::bary_gs::corner_source(&e.name).is_some())
             .map(|e| (e.row, e.col, e.cols))
             .collect();
-        assert!(locations.iter().all(|&(row, _, width)| row == locations[0].0 && width == 1));
-        assert_eq!(locations.iter().map(|&(_, col, _)| col).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(
+            locations
+                .iter()
+                .all(|&(row, _, width)| row == locations[0].0 && width == 1)
+        );
         assert_eq!(
-            inputs.iter().filter(|e| e.name == super::bary_gs::WEIGHTS).count(),
+            locations.iter().map(|&(_, col, _)| col).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(
+            inputs
+                .iter()
+                .filter(|e| e.name == super::bary_gs::WEIGHTS)
+                .count(),
             1
         );
         validate(&shader);
@@ -3499,7 +3787,8 @@ mod barycentric_tests {
                         };
                         assert_eq!(gs.is_none(), native);
                         let root = host.root_signature(&vs, &ps).unwrap();
-                        let pso = host.pipeline_with_gs(&root, &vs.dxil, gs.as_deref(), &ps.dxil)
+                        let pso = host
+                            .pipeline_with_gs(&root, &vs.dxil, gs.as_deref(), &ps.dxil)
                             .expect("interpolation pipeline");
                         let out = host
                             .draw(
@@ -3533,7 +3822,9 @@ mod barycentric_tests {
                             }
                         }
                     }
-                    eprintln!("partial interpolation renders correctly on {backend} native={native} rectangle={rectangle}");
+                    eprintln!(
+                        "partial interpolation renders correctly on {backend} native={native} rectangle={rectangle}"
+                    );
                 }
                 ran += 1;
             }

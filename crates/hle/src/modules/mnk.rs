@@ -149,6 +149,7 @@ fn mouse() -> std::sync::MutexGuard<'static, Mouse> {
 fn recenter(hwnd: HWND) -> Option<[i32; 2]> {
     let mut rect = RECT::default();
     let mut cursor = POINT::default();
+    // SAFETY: The output points to a live POINT on this thread's stack.
     unsafe {
         if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
             return None;
@@ -208,8 +209,10 @@ impl Mouse {
 pub(super) fn sample() -> Option<PadState> {
     let b = config()?;
     let mut m = mouse();
+    // SAFETY: This query takes no pointers and returns the current foreground window handle.
     let hwnd = unsafe { wm::GetForegroundWindow() };
     let mut pid = 0;
+    // SAFETY: The process ID output refers to a live writable local.
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if hwnd.is_null() || pid != std::process::id() {
         *m = Mouse::default();
@@ -236,6 +239,7 @@ pub(super) fn sample() -> Option<PadState> {
         m.update_look(delta, now, elapsed, b.sensitivity);
         m.last = Some(now);
     }
+    // SAFETY: The virtual-key query takes an integer and does not dereference caller memory.
     let held = |vk: u8| (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
     let axes = b
         .axes

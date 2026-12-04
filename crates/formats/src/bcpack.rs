@@ -123,7 +123,8 @@ impl Tables {
     pub fn builtin() -> Result<Tables, Error> {
         let path = std::env::var_os("EPHEMERAL_BCPACK_TABLES")
             .ok_or(Error("set EPHEMERAL_BCPACK_TABLES to a local table file"))?;
-        let bytes = std::fs::read(path).map_err(|_| Error("could not read the local BCPack tables"))?;
+        let bytes =
+            std::fs::read(path).map_err(|_| Error("could not read the local BCPack tables"))?;
         Tables::parse(&bytes)
     }
 
@@ -751,7 +752,11 @@ fn pbits(mode: u16) -> bool {
 /// have one; elsewhere bits 3-4 are something else and, read as a rotation,
 /// swapped alpha with a colour channel (ScarlettPort 01d5cf9, VIctory #3111).
 fn rotation(ctrl: u16) -> usize {
-    if matches!(ctrl & 7, 4 | 5) { usize::from(ctrl >> 3 & 3) } else { 0 }
+    if matches!(ctrl & 7, 4 | 5) {
+        usize::from(ctrl >> 3 & 3)
+    } else {
+        0
+    }
 }
 
 /// Channel precisions: the p-bit is red's lowest bit; rotation swaps alpha
@@ -1177,11 +1182,19 @@ mod tests {
     fn bc7_rotation_only_in_modes_4_and_5() {
         use super::{bc7_precision, rotation};
         for mode in 0u16..8 {
-            assert_eq!(rotation(mode | 2 << 3), if matches!(mode, 4 | 5) { 2 } else { 0 }, "mode {mode}");
+            assert_eq!(
+                rotation(mode | 2 << 3),
+                if matches!(mode, 4 | 5) { 2 } else { 0 },
+                "mode {mode}"
+            );
         }
         // A mode without a rotation field keeps its precisions whatever bits 3-4 hold.
         for mode in [0u16, 1, 2, 3, 6, 7] {
-            assert_eq!(bc7_precision(mode | 3 << 3), bc7_precision(mode), "mode {mode}");
+            assert_eq!(
+                bc7_precision(mode | 3 << 3),
+                bc7_precision(mode),
+                "mode {mode}"
+            );
         }
     }
 

@@ -5,31 +5,57 @@
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
 fn cpu_sets() -> Vec<(u32, u8)> {
-    cpu_set_records().into_iter().map(|(id, class, _, _)| (id, class)).collect()
+    cpu_set_records()
+        .into_iter()
+        .map(|(id, class, _, _)| (id, class))
+        .collect()
 }
 
 /// [`cpu_sets`] with each set's core (two SMT siblings share one) and logical processor.
 fn cpu_set_records() -> Vec<(u32, u8, u8, u8)> {
-    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
     // SAFETY: a size query, then the call into a buffer of that size.
-    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    unsafe {
+        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0)
+    };
     let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
     // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
-    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            buffer.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+            GetCurrentProcess(),
+            0,
+        )
+    };
     let mut sets = Vec::new();
     let mut at = 0usize;
     while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
         // SAFETY: a record inside the buffer; each says its own size.
-        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        let info = unsafe {
+            &*(buffer
+                .as_ptr()
+                .cast::<u8>()
+                .add(at)
+                .cast::<SYSTEM_CPU_SET_INFORMATION>())
+        };
         if info.Size == 0 {
             break;
         }
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LogicalProcessorIndex));
+            sets.push((
+                set.Id,
+                set.EfficiencyClass,
+                set.CoreIndex,
+                set.LogicalProcessorIndex,
+            ));
         }
         at += info.Size as usize;
     }
@@ -40,7 +66,11 @@ fn cpu_set_records() -> Vec<(u32, u8, u8, u8)> {
 fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
-    if fast.len() == sets.len() { Vec::new() } else { fast }
+    if fast.len() == sets.len() {
+        Vec::new()
+    } else {
+        fast
+    }
 }
 
 /// `(set id, logical processor)` of the first set of each core of the fastest
@@ -82,15 +112,28 @@ struct Reserved {
 fn reserve_of(records: &[(u32, u8, u8, u8)]) -> Option<Reserved> {
     let best = records.iter().map(|r| r.1).max()?;
     let cores = physical_of(records).len();
-    let core = records.iter().filter(|r| r.1 == best).map(|r| r.2).next_back()?;
-    (cores >= 3).then(|| Reserved { sets: records.iter().filter(|r| r.2 == core).map(|r| r.0).collect() })
+    let core = records
+        .iter()
+        .filter(|r| r.1 == best)
+        .map(|r| r.2)
+        .next_back()?;
+    (cores >= 3).then(|| Reserved {
+        sets: records
+            .iter()
+            .filter(|r| r.2 == core)
+            .map(|r| r.0)
+            .collect(),
+    })
 }
 
 fn reserved() -> Option<&'static Reserved> {
     static RESERVED: std::sync::OnceLock<Option<Reserved>> = std::sync::OnceLock::new();
     RESERVED
         .get_or_init(|| {
-            std::env::var_os("EPHEMERAL_SUBMIT_CORE").is_some_and(|v| v == "1").then(|| reserve_of(&cpu_set_records())).flatten()
+            std::env::var_os("EPHEMERAL_SUBMIT_CORE")
+                .is_some_and(|v| v == "1")
+                .then(|| reserve_of(&cpu_set_records()))
+                .flatten()
         })
         .as_ref()
 }
@@ -107,7 +150,11 @@ pub(crate) fn take_core_for_submit() {
         GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets,
     };
     let Some(r) = reserved() else { return };
-    let others: Vec<u32> = cpu_set_records().iter().map(|x| x.0).filter(|id| !r.sets.contains(id)).collect();
+    let others: Vec<u32> = cpu_set_records()
+        .iter()
+        .map(|x| x.0)
+        .filter(|id| !r.sets.contains(id))
+        .collect();
     // SAFETY: our own process and thread, and the system's own set ids.
     let ok = unsafe {
         SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) != 0
@@ -127,10 +174,16 @@ pub(crate) fn keep_wide_beside_submit() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
     let Some(r) = reserved() else { return };
     let (fast, _) = fast();
-    let base: Vec<u32> = if stage() >= 2 && !fast.is_empty() { fast.clone() } else { cpu_sets().iter().map(|c| c.0).collect() };
+    let base: Vec<u32> = if stage() >= 2 && !fast.is_empty() {
+        fast.clone()
+    } else {
+        cpu_sets().iter().map(|c| c.0).collect()
+    };
     let sets: Vec<u32> = base.into_iter().filter(|&id| id != r.sets[0]).collect();
     // SAFETY: our own thread and a list of the system's own set ids.
-    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) } == 0 {
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), sets.as_ptr(), sets.len() as u32) }
+        == 0
+    {
         tracing::warn!(error = %std::io::Error::last_os_error(), "a wide thread could not be kept beside the submitting thread");
     }
 }
@@ -142,7 +195,12 @@ pub(crate) fn keep_wide_beside_submit() {
 /// slow ones stood idle.
 fn stage() -> u32 {
     static STAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *STAGE.get_or_init(|| std::env::var("EPHEMERAL_FAST_CORES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+    *STAGE.get_or_init(|| {
+        std::env::var("EPHEMERAL_FAST_CORES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+    })
 }
 
 /// Asks the system to run the calling thread, which a frame waits for, on
@@ -178,13 +236,23 @@ fn ask(what: &str, from: u32) {
     }
     // Not the core kept for the submitting thread, which would override the
     // process's default sets ([`take_core_for_submit`]).
-    let fast: Vec<u32> = fast.iter().copied().filter(|id| !reserved().is_some_and(|r| r.sets.contains(id))).collect();
+    let fast: Vec<u32> = fast
+        .iter()
+        .copied()
+        .filter(|id| !reserved().is_some_and(|r| r.sets.contains(id)))
+        .collect();
     // SAFETY: our own thread and a list of the system's own set ids.
-    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
+    let ok =
+        unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
     if ok == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
     } else {
-        tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (EPHEMERAL_FAST_CORES=0: not)");
+        tracing::info!(
+            what,
+            fast = fast.len(),
+            of,
+            "the thread is kept on the fast cores (EPHEMERAL_FAST_CORES=0: not)"
+        );
     }
 }
 
@@ -252,20 +320,28 @@ impl Priority {
     }
 
     fn by(raised: fn() -> bool) -> Self {
-        let mut priority = Self { raised, applied: None };
+        let mut priority = Self {
+            raised,
+            applied: None,
+        };
         priority.keep();
         priority
     }
 
     pub(crate) fn keep(&mut self) {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_NORMAL,
         };
         let on = (self.raised)();
         if self.applied == Some(on) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        let priority = if on {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);
@@ -282,26 +358,41 @@ mod tests {
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         // 4C/8T (i7-4790): siblings share a core; one set per core.
-        let smt: Vec<(u32, u8, u8, u8)> = (0..8).map(|i| (256 + i, 0, (i / 2) as u8, i as u8)).collect();
+        let smt: Vec<(u32, u8, u8, u8)> = (0..8)
+            .map(|i| (256 + i, 0, (i / 2) as u8, i as u8))
+            .collect();
         assert_eq!(physical_of(&smt), [(256, 0), (258, 2), (260, 4), (262, 6)]);
         // Hybrid: only the fastest class.
-        assert_eq!(physical_of(&[(256, 1, 0, 0), (257, 1, 0, 1), (258, 0, 1, 2)]), [(256, 0)]);
+        assert_eq!(
+            physical_of(&[(256, 1, 0, 0), (257, 1, 0, 1), (258, 0, 1, 2)]),
+            [(256, 0)]
+        );
         // The last core, both siblings, the first for the submitting thread.
         assert_eq!(reserve_of(&smt).unwrap().sets, [262, 263]);
         // Hybrid: the last fast core, not a slow one.
-        let hybrid = [(256, 1, 0, 0), (257, 1, 0, 1), (258, 1, 1, 2), (259, 1, 2, 3), (260, 1, 2, 4), (261, 0, 3, 5)];
+        let hybrid = [
+            (256, 1, 0, 0),
+            (257, 1, 0, 1),
+            (258, 1, 1, 2),
+            (259, 1, 2, 3),
+            (260, 1, 2, 4),
+            (261, 0, 3, 5),
+        ];
         assert_eq!(reserve_of(&hybrid).unwrap().sets, [259, 260]);
         // Too few cores to give one away.
         assert!(reserve_of(&smt[..4]).is_none());
         assert!(!cpu_sets().is_empty());
-        std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        std::thread::spawn(|| keep_on_fast_cores("test"))
+            .join()
+            .unwrap();
     }
 
     #[test]
     fn a_priority_goes_by_its_own_switch_there_and_back() {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_NORMAL,
         };
         static ON: AtomicBool = AtomicBool::new(false);
         std::thread::spawn(|| {
@@ -310,7 +401,10 @@ mod tests {
             let before = now();
             let mut priority = Priority::by(|| ON.load(Relaxed));
             // Off: as a thread is made.
-            assert_eq!((before, now()), (THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_NORMAL));
+            assert_eq!(
+                (before, now()),
+                (THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_NORMAL)
+            );
             ON.store(true, Relaxed);
             priority.keep();
             assert_eq!(now(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -318,7 +412,9 @@ mod tests {
             priority.keep();
             assert_eq!(now(), THREAD_PRIORITY_NORMAL);
             // The relay's is off unless asked.
-            if std::env::var_os("EPHEMERAL_RELAY_PRIORITY").is_none() && std::env::var_os("EPHEMERAL_AB").is_none() {
+            if std::env::var_os("EPHEMERAL_RELAY_PRIORITY").is_none()
+                && std::env::var_os("EPHEMERAL_AB").is_none()
+            {
                 Priority::of_relay();
                 assert_eq!(now(), THREAD_PRIORITY_NORMAL);
             }

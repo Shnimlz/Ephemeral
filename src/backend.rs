@@ -11,6 +11,7 @@ mod d3d12 {
 
     fn device() -> Result<ID3D12Device, String> {
         let mut device = None;
+        // SAFETY: the output points to a live, initialized COM slot.
         unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }
             .map_err(|error| format!("D3D12CreateDevice: {error}"))?;
         device.ok_or_else(|| "D3D12CreateDevice no devolvió un dispositivo".into())
@@ -45,7 +46,7 @@ mod d3d12 {
             ..Default::default()
         };
         let mut resource = None;
-        // The buffer and heap descriptions are initialized and live through the call.
+        // SAFETY: the buffer and heap descriptions are initialized and live through the call.
         unsafe {
             device.CreateCommittedResource(
                 &heap,
@@ -80,7 +81,7 @@ mod d3d12 {
         };
         let fail = |error: windows::core::Error| error.to_string();
 
-        // Both resources are BYTES-wide committed buffer subresources. The CPU writes only the
+        // SAFETY: both resources are BYTES-wide committed buffer subresources. The CPU writes only the
         // upload buffer and reads the readback buffer only after the queue reaches the fence.
         unsafe {
             let mut mapped = std::ptr::null_mut();

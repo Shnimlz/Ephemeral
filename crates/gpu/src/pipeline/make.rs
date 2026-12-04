@@ -71,11 +71,18 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        key.update(
+            graphics
+                .as_ref()
+                .map(|g| g.describe())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         Pending {
             // A mesh pipeline has no vertex inputs, so it looked like a pass over
             // the screen and took its 10 s budget (RAZDA4A-XEN 61678c50, B11).
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()) && shaders.iter().all(|s| s.stage != "mesh"),
+            screen: graphics.as_ref().is_some_and(|g| g.screen_pass())
+                && shaders.iter().all(|s| s.stage != "mesh"),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -104,7 +111,8 @@ impl Pending {
         if self.compiling.swap(true, Ordering::AcqRel) {
             let (lock, done) = &DONE;
             let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _wait = done.wait_while(held, |_| self.made.get().is_none())
+            let _wait = done
+                .wait_while(held, |_| self.made.get().is_none())
                 .unwrap_or_else(|e| e.into_inner());
             return;
         }
@@ -115,8 +123,16 @@ impl Pending {
         if let Some(path) = &trace {
             use std::io::Write;
             let _trace = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                let shaders: Vec<String> = self.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let shaders: Vec<String> = self
+                    .shaders
+                    .iter()
+                    .map(|s| format!("{} {}", s.stage, s.hash))
+                    .collect();
                 let _ = writeln!(f, "start\t{}\t{}", self.key, shaders.join(","));
             }
         }
@@ -127,7 +143,11 @@ impl Pending {
         if let Some(path) = &trace {
             use std::io::Write;
             let _trace = TRACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 let _ = writeln!(f, "end\t{}", self.key);
             }
         }
@@ -187,10 +207,17 @@ fn wait_budget(frame: u64) -> Duration {
         let millis = std::env::var("EPHEMERAL_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok());
-        tracing::info!(?millis, "host pipeline wait budget per frame (none: {WARMUP_MS} ms, then {STEADY_MS} ms)");
+        tracing::info!(
+            ?millis,
+            "host pipeline wait budget per frame (none: {WARMUP_MS} ms, then {STEADY_MS} ms)"
+        );
         millis.map(Duration::from_millis)
     });
-    set.unwrap_or(Duration::from_millis(if frame < WARMUP_FRAMES { WARMUP_MS } else { STEADY_MS }))
+    set.unwrap_or(Duration::from_millis(if frame < WARMUP_FRAMES {
+        WARMUP_MS
+    } else {
+        STEADY_MS
+    }))
 }
 
 /// As [`wait_budget`], for passes over the screen (`EPHEMERAL_SCREEN_WAIT_MS`,
@@ -198,7 +225,10 @@ fn wait_budget(frame: u64) -> Duration {
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("EPHEMERAL_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        let millis = std::env::var("EPHEMERAL_SCREEN_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000);
         Duration::from_millis(millis)
     })
 }
@@ -268,7 +298,10 @@ fn compute_waits() -> bool {
 fn compute_waits_most() -> Duration {
     static MOST: OnceLock<Duration> = OnceLock::new();
     *MOST.get_or_init(|| {
-        let millis = std::env::var("EPHEMERAL_PIPELINE_COMPUTE_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000);
+        let millis = std::env::var("EPHEMERAL_PIPELINE_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(3000);
         Duration::from_millis(millis)
     })
 }
@@ -300,7 +333,11 @@ fn compute_spent(frame: u64, took: Duration) {
     }
     spent.1 += took;
     if spent.1 >= compute_waits_most() && spent.1 - took < compute_waits_most() {
-        tracing::info!(frame, waited_ms = spent.1.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+        tracing::info!(
+            frame,
+            waited_ms = spent.1.as_millis() as u64,
+            "compute pipelines: this frame waited its most for them; the rest are made by the workers"
+        );
     }
 }
 
@@ -354,13 +391,18 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget(frame) };
+    let budget = if screen {
+        screen_budget()
+    } else {
+        wait_budget(frame)
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+    static SPENT: [Mutex<(u64, Duration)>; 2] =
+        [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let shared = shared_budget();
     let left = {
@@ -385,7 +427,10 @@ fn wait(p: &Pending, frame: u64) {
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = done
+            .wait_timeout(held, rest)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
     drop(held);
     let waited = started.elapsed().min(left);
@@ -436,7 +481,11 @@ fn slow_limit() -> usize {
         if std::env::var_os("EPHEMERAL_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_count(
+                None,
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+            ) / 4)
+                .max(1)
         }
     })
 }
@@ -469,7 +518,11 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        self.push_as(
+            p,
+            priority,
+            slow_limit() != usize::MAX && super::library::slow(&p.key),
+        )
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -490,10 +543,16 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize, textures_first: bool) -> Option<Arc<Pending>> {
+    fn pop(
+        &mut self,
+        screens_only: bool,
+        slow_limit: usize,
+        textures_first: bool,
+    ) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+            std::iter::from_fn(|| list.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let (p, state) = if let Some(p) = self.screen.pop_front() {
             (p, MAKING)
@@ -542,7 +601,9 @@ fn newest(list: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
         return list.pop_front();
     }
     let since = crate::frame::current().saturating_sub(1);
-    let at = list.iter().position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
+    let at = list
+        .iter()
+        .position(|p| p.asked_frame.load(Ordering::Relaxed) >= since);
     match at {
         Some(at) => list.remove(at),
         None => list.pop_front(),
@@ -568,7 +629,6 @@ pub(crate) fn texture_pressure(active: bool) {
     }
 }
 
-
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
@@ -589,7 +649,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            PEAK.fetch_max(
+                WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -603,7 +666,11 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit(), TEXTURES_FIRST.load(Ordering::Relaxed)) {
+        if let Some(p) = queue.pop(
+            screens_only,
+            slow_limit(),
+            TEXTURES_FIRST.load(Ordering::Relaxed),
+        ) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -654,7 +721,11 @@ fn spawn_worker(slot: usize, screens_only: bool) -> std::io::Result<Worker> {
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let priority = if lowest {
+                    THREAD_PRIORITY_LOWEST
+                } else {
+                    THREAD_PRIORITY_BELOW_NORMAL
+                };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             loop {
@@ -669,7 +740,11 @@ fn spawn_worker(slot: usize, screens_only: bool) -> std::io::Result<Worker> {
                 }
             }
         })?;
-    Ok(Worker { thread, active, screens_only })
+    Ok(Worker {
+        thread,
+        active,
+        screens_only,
+    })
 }
 
 fn finished(p: &Pending) -> bool {
@@ -694,7 +769,11 @@ fn worker_ended(worker: &Worker) -> bool {
 }
 
 fn recover_worker(worker: &Worker) {
-    let active = worker.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let active = worker
+        .active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
     if let Some(p) = active {
         tracing::warn!(key = %p.key, shaders = ?p.shaders, "pipeline worker exited while compiling");
         p.publish(None);
@@ -739,21 +818,30 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let workers = worker_count(
-            std::env::var("EPHEMERAL_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::env::var("EPHEMERAL_PIPELINE_WORKERS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
         );
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         let total = workers + screens;
-        let pool: Vec<_> = (0..total).filter_map(|slot| {
-            spawn_worker(slot, slot >= workers)
-                .inspect_err(|error| tracing::warn!(%error, "no pipeline worker"))
-                .ok()
-        }).collect();
+        let pool: Vec<_> = (0..total)
+            .filter_map(|slot| {
+                spawn_worker(slot, slot >= workers)
+                    .inspect_err(|error| tracing::warn!(%error, "no pipeline worker"))
+                    .ok()
+            })
+            .collect();
         if pool.is_empty() {
             return false;
         }
-        tracing::info!(workers, stack_mib = pipeline_stack() >> 20, "pipeline workers");
-        if let Err(error) = std::thread::Builder::new().name("ephemeral-pipeline-watch".into())
+        tracing::info!(
+            workers,
+            stack_mib = pipeline_stack() >> 20,
+            "pipeline workers"
+        );
+        if let Err(error) = std::thread::Builder::new()
+            .name("ephemeral-pipeline-watch".into())
             .spawn(move || watch_workers(pool, total))
         {
             tracing::warn!(%error, "could not start pipeline worker monitor");
@@ -855,7 +943,10 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &requested));
+        assert!(Arc::ptr_eq(
+            &queue.pop(false, 1, false).unwrap(),
+            &requested
+        ));
         assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &earlier));

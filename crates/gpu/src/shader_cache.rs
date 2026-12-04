@@ -147,13 +147,28 @@ pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String>
 
 fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
-        let run = || ephemeral_shader::emit::with_wide_first(wide_first(c), || ephemeral_shader::emit::translate(c));
-        if masked { ephemeral_shader::emit::with_pixel_mask(run) } else { run() }.map_err(|e| e.to_string())
+        let run = || {
+            ephemeral_shader::emit::with_wide_first(wide_first(c), || {
+                ephemeral_shader::emit::translate(c)
+            })
+        };
+        if masked {
+            ephemeral_shader::emit::with_pixel_mask(run)
+        } else {
+            run()
+        }
+        .map_err(|e| e.to_string())
     };
     match CACHE.get() {
         Some(cache) => {
             let mut build = build();
-            let mut also = |what: &[u8]| build = *blake3::Hasher::new().update(&build).update(what).finalize().as_bytes();
+            let mut also = |what: &[u8]| {
+                build = *blake3::Hasher::new()
+                    .update(&build)
+                    .update(what)
+                    .finalize()
+                    .as_bytes()
+            };
             if masked {
                 also(b"pixel-mask");
             }

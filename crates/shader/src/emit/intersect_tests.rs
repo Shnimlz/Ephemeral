@@ -305,7 +305,14 @@ fn scene() -> (Scene, Vec<Vec<Case>>) {
     // A child that is not there with inverted infinite bounds (the title's
     // builder leaves such slots): every ray "enters" it at minus infinity.
     let mut empty = lined;
-    empty[1] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    empty[1] = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
     let ids3 = [0x105, bvh::NONE, 0x304, 0x400];
     box_nodes.push((s.add(nodes::box32(ids3, empty), 32), 5));
     // Random boxes.
@@ -676,8 +683,12 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
 #[test]
 fn shadow_ray_programs_are_told_by_name() {
     use super::lower::intersect::occlusion_program;
-    assert!(occlusion_program(b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."));
-    assert!(!occlusion_program(b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."));
+    assert!(occlusion_program(
+        b"..CS_RaytraceShadows_Mixed_22f3acbc_Wrapped.."
+    ));
+    assert!(!occlusion_program(
+        b"..CS_RaytraceVBuffer_0a1b2c3d_Wrapped.."
+    ));
     assert!(!occlusion_program(b"..CS_ScreenProbes_TraceRays_BVH.."));
     assert!(!occlusion_program(b"..CS_CollisionRaytraced.."));
     assert!(!occlusion_program(b"..CS_RayMiss_de6b91a6_Wrapped.."));

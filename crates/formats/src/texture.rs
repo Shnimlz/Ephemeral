@@ -335,7 +335,9 @@ impl Layout {
             && d.samples.is_power_of_two()
             && d.samples <= 8
             && (d.samples == 1
-                || (d.dimension == Dimension::Tex2d && d.mips == 1 && d.swizzle != Swizzle::LINEAR))
+                || (d.dimension == Dimension::Tex2d
+                    && d.mips == 1
+                    && d.swizzle != Swizzle::LINEAR))
             && (d.dimension != Dimension::Tex1d || (d.height == 1 && d.block == 1))
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -392,13 +394,18 @@ impl Layout {
         let element_log2 = d.element_bytes.trailing_zeros();
         let bpe = u64::from(d.element_bytes);
         let block_bytes = 1u64 << block_log2;
-        let thick = d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
+        let thick =
+            d.dimension == Dimension::Tex3d && (d.swizzle.standard() || d.swizzle.display());
         let block = if thick {
             // ComputeThickBlockDimension
             let amp = (block_log2 - 10) / 3;
             let rest = (block_log2 - 10) % 3;
             let b = BLOCK_1K_3D[element_log2 as usize];
-            [b[0] << amp, b[1] << (amp + rest / 2), b[2] << (amp + u32::from(rest != 0))]
+            [
+                b[0] << amp,
+                b[1] << (amp + rest / 2),
+                b[2] << (amp + u32::from(rest != 0)),
+            ]
         } else {
             // ComputeThinBlockDimension
             let samples_log2 = d.samples.trailing_zeros();
@@ -414,7 +421,12 @@ impl Layout {
         let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
-        let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
+        let padded = |i| {
+            (
+                padded_dim(d.width, i, d.block),
+                padded_dim(d.height, i, d.block),
+            )
+        };
         let mut mips = Vec::with_capacity(d.mips as usize);
         let mut first_tail_mip = d.mips;
         let mut slice_size = 0u64;
@@ -429,10 +441,8 @@ impl Layout {
                 offset: 0,
                 tail: None,
             });
-            slice_size = u64::from(mips[0].pitch)
-                * u64::from(mips[0].rows)
-                * bpe
-                * u64::from(d.samples);
+            slice_size =
+                u64::from(mips[0].pitch) * u64::from(mips[0].rows) * bpe * u64::from(d.samples);
         } else {
             // GetMipTailDim: the largest mip the tail takes.
             let mut tail_max = block;
@@ -575,10 +585,12 @@ impl Layout {
     /// allocation. The caller supplies the console's pipe configuration.
     pub fn configure_render_xor(&mut self, config: RenderPipeConfig) {
         let d = &self.desc;
-        if d.dimension == Dimension::Tex2d && d.swizzle == Swizzle::SW_64KB_R_X
+        if d.dimension == Dimension::Tex2d
+            && d.swizzle == Swizzle::SW_64KB_R_X
             && (d.width, d.height, d.depth, d.mips) == (256, 256, 1, 1)
             && (d.element_bytes, d.block, d.samples) == (4, 1, 1)
-            && self.block == [128, 128, 1] && self.size == 256 * 256 * 4
+            && self.block == [128, 128, 1]
+            && self.size == 256 * 256 * 4
         {
             self.render_xor = Some(config);
         }
@@ -594,7 +606,9 @@ impl Layout {
     /// host renders; add them when a title copies into or out of one, as
     /// the ocean's CPU code reads its height map.
     pub fn addressable(&self) -> bool {
-        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty() || self.render_xor.is_some()
+        self.desc.swizzle == Swizzle::LINEAR
+            || !self.pattern[0].is_empty()
+            || self.render_xor.is_some()
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
@@ -645,7 +659,8 @@ impl Layout {
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
         let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
-        (blocks << log2) + u64::from(self.pattern[1][(y % bh) as usize] | self.pattern[2][z as usize])
+        (blocks << log2)
+            + u64::from(self.pattern[1][(y % bh) as usize] | self.pattern[2][z as usize])
     }
 
     /// The part of an address that depends on the column.
@@ -681,7 +696,12 @@ impl Layout {
             .iter()
             .map(|m| match m.tail {
                 Some(_) => self.alignment,
-                None => m.offset + u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes),
+                None => {
+                    m.offset
+                        + u64::from(m.pitch)
+                            * u64::from(m.rows)
+                            * u64::from(self.desc.element_bytes)
+                }
             })
             .max()
             .unwrap_or(self.size)
@@ -766,7 +786,11 @@ impl Layout {
         } else {
             (dst.len(), src.len())
         };
-        let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
+        let tiled_need = if DETILE {
+            self.bytes_from(mip)
+        } else {
+            self.size
+        };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
@@ -963,7 +987,14 @@ impl Texture {
             1
         };
         let mips = match desc.mips {
-            0 => 32 - desc.width.max(desc.height).max(depth3d).max(1).leading_zeros(),
+            0 => {
+                32 - desc
+                    .width
+                    .max(desc.height)
+                    .max(depth3d)
+                    .max(1)
+                    .leading_zeros()
+            }
             n => n,
         };
         let plane = |bytes| Desc {
@@ -1010,9 +1041,17 @@ mod tests {
     fn render_xor_water_matches_both_consoles_with_padded_rows() {
         // Golden FNV-1a digests of every tiled byte from XCL 85e3826's
         // independent GFX10 tiler. Each texel stores its own linear index.
-        let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
-            depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
-            swizzle: Swizzle::SW_64KB_R_X };
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_R_X,
+        };
         let pitch = 1040;
         let mut linear = vec![0xfe; 255 * pitch + 1024];
         for y in 0..256usize {
@@ -1021,13 +1060,17 @@ mod tests {
                 linear[at..at + 4].copy_from_slice(&((y * 256 + x) as u32).to_le_bytes());
             }
         }
-        for (cfg, expected) in [(RenderPipeConfig::Pipes8Packers4, 0xc0e94c4e1b16af25),
-            (RenderPipeConfig::Pipes32Packers8, 0x49527ce701b6e325)] {
+        for (cfg, expected) in [
+            (RenderPipeConfig::Pipes8Packers4, 0xc0e94c4e1b16af25),
+            (RenderPipeConfig::Pipes32Packers8, 0x49527ce701b6e325),
+        ] {
             let mut layout = Layout::new(&desc).unwrap();
             assert!(!layout.addressable());
             layout.configure_render_xor(cfg);
             let mut tiled = vec![0xbc; layout.size as usize];
-            layout.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
+            layout
+                .tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch)
+                .unwrap();
             let digest = tiled.iter().fold(0xcbf29ce484222325u64, |h, &b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
             });
@@ -1039,7 +1082,9 @@ mod tests {
                 }
             }
             let mut round_trip = vec![0xfe; linear.len()];
-            layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
+            layout
+                .detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch)
+                .unwrap();
             assert_eq!(round_trip, linear);
         }
     }
@@ -1153,7 +1198,11 @@ mod tests {
             let mut seen = vec![false; l.size as usize];
             let mut tiled = vec![0u8; l.size as usize];
             let n = d.element_bytes as usize;
-            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            let slices = if d.dimension == Dimension::Tex3d {
+                1
+            } else {
+                d.depth
+            };
             for slice in 0..slices {
                 for mip in 0..d.mips {
                     let m = l.mips[mip as usize];
@@ -1182,7 +1231,11 @@ mod tests {
                                 seen[at] = true;
                             }
                         }
-                        assert!(back[base + plane - 11..base + plane].iter().all(|&b| b == 0xcc));
+                        assert!(
+                            back[base + plane - 11..base + plane]
+                                .iter()
+                                .all(|&b| b == 0xcc)
+                        );
                     }
                 }
             }
@@ -1448,7 +1501,11 @@ mod tests {
     #[test]
     fn smaller_mips_need_only_the_start_of_the_texture() {
         for swizzle in [Swizzle::SW_4KB_S, Swizzle(9)] {
-            let l = Layout::new(&Desc { block: 4, ..desc(1024, 1024, 9, 8, swizzle) }).unwrap();
+            let l = Layout::new(&Desc {
+                block: 4,
+                ..desc(1024, 1024, 9, 8, swizzle)
+            })
+            .unwrap();
             assert_eq!(l.bytes_from(0), l.size);
             let needs: Vec<u64> = (0..9).map(|mip| l.bytes_from(mip)).collect();
             assert!(needs.windows(2).all(|w| w[0] >= w[1]), "{needs:?}");
@@ -1459,7 +1516,8 @@ mod tests {
                 let pitch = m.width as usize * 8;
                 let read = |tiled: &[u8]| {
                     let mut linear = vec![0; pitch * m.height as usize];
-                    l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize).map(|()| linear)
+                    l.detile(tiled, mip, 0, &mut linear, pitch, pitch * m.height as usize)
+                        .map(|()| linear)
                 };
                 let len = l.bytes_from(mip) as usize;
                 assert_eq!(read(&tiled[..len]), read(&tiled));
@@ -1467,7 +1525,12 @@ mod tests {
             }
         }
         // Slices each hold their chain: the whole texture.
-        let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
+        let l = Layout::new(&Desc {
+            depth: 2,
+            block: 4,
+            ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S)
+        })
+        .unwrap();
         assert_eq!(l.bytes_from(4), l.size);
     }
 

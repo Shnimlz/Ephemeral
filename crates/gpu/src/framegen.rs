@@ -38,7 +38,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
+};
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -102,7 +104,10 @@ struct Header {
 }
 
 fn header(kind: u64) -> Header {
-    Header { kind, next: null_mut() }
+    Header {
+        kind,
+        next: null_mut(),
+    }
 }
 
 #[repr(C)]
@@ -346,15 +351,22 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
     if unsafe { query(null_mut(), &mut versions.header) } != OK {
         return None;
     }
-    ids.into_iter().zip(names).take(count as usize).find_map(|(id, name)| {
-        if id == 0 || name.is_null() {
-            return None;
-        }
-        // SAFETY: the API returns static NUL-terminated version names.
-        let name = unsafe { CStr::from_ptr(name) }.to_bytes();
-        let matches = if version.ends_with(b".") { name.starts_with(version) } else { name == version };
-        matches.then_some(id)
-    })
+    ids.into_iter()
+        .zip(names)
+        .take(count as usize)
+        .find_map(|(id, name)| {
+            if id == 0 || name.is_null() {
+                return None;
+            }
+            // SAFETY: the API returns static NUL-terminated version names.
+            let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+            let matches = if version.ends_with(b".") {
+                name.starts_with(version)
+            } else {
+                name == version
+            };
+            matches.then_some(id)
+        })
 }
 
 /// Loads AMD's frame generation from `dir` (the FidelityFX SDK's
@@ -363,7 +375,8 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
 pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        LoadLibraryExW,
     };
     let path = std::path::absolute(dir.join(DLL)).map_err(|e| e.to_string())?;
     if !path.is_file() {
@@ -371,9 +384,18 @@ pub(crate) fn load(dir: &Path, ml: bool) -> Result<String, String> {
     }
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: a NUL-terminated path; its own folder and System32 only.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let module = unsafe {
+        LoadLibraryExW(
+            wide.as_ptr(),
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
     if module.is_null() {
-        return Err(format!("{DLL} did not load ({})", std::io::Error::last_os_error()));
+        return Err(format!(
+            "{DLL} did not load ({})",
+            std::io::Error::last_os_error()
+        ));
     }
     let find = |name: &CStr| {
         // SAFETY: a loaded module and a NUL-terminated name.
@@ -466,10 +488,17 @@ unsafe impl Send for Context {}
 
 impl Context {
     fn create(api: &'static Api, desc: &mut Header) -> Result<Self, u32> {
-        let mut ctx = Self { api, handle: null_mut() };
+        let mut ctx = Self {
+            api,
+            handle: null_mut(),
+        };
         // SAFETY: the typed chain and the handle slot live through the call.
         let code = unsafe { (api.create)(&mut ctx.handle, desc, null()) };
-        if code == OK && !ctx.handle.is_null() { Ok(ctx) } else { Err(code) }
+        if code == OK && !ctx.handle.is_null() {
+            Ok(ctx)
+        } else {
+            Err(code)
+        }
     }
 
     fn configure(&self, desc: &mut Configure) -> u32 {
@@ -504,14 +533,20 @@ impl Context {
     }
 
     fn provider(&self) -> String {
-        let mut q = ProviderVersion { header: header(PROVIDER_VERSION), id: 0, name: null() };
+        let mut q = ProviderVersion {
+            header: header(PROVIDER_VERSION),
+            id: 0,
+            name: null(),
+        };
         // SAFETY: a provider query on our context.
         let code = unsafe { (self.api.query)(&mut { self.handle }, &mut q.header) };
         if code != OK || q.name.is_null() {
             return String::new();
         }
         // SAFETY: a NUL-terminated name the DLL keeps.
-        unsafe { CStr::from_ptr(q.name) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr(q.name) }
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -600,7 +635,10 @@ impl Presentation {
     ) -> Option<(IDXGISwapChain3, Self)> {
         let api = api()?;
         if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it");
+            tracing::warn!(
+                format = desc.Format.0,
+                "FidelityFX frame generation: only an RGBA8 swap chain; presenting without it"
+            );
             return None;
         }
         let providers = if let Some(legacy) = api.legacy_providers {
@@ -610,19 +648,33 @@ impl Presentation {
                 find_provider(api.query, CREATE, device.as_raw(), b"4.0.2"),
                 find_provider(api.query, SWAPCHAIN_CREATE, device.as_raw(), b"4.0.0"),
             ) else {
-                tracing::warn!("FidelityFX frame generation: the GPU did not offer the 4.0.2 generator and 4.0.0 proxy; off");
+                tracing::warn!(
+                    "FidelityFX frame generation: the GPU did not offer the 4.0.2 generator and 4.0.0 proxy; off"
+                );
                 return None;
             };
-            Providers { generator, swapchain }
+            Providers {
+                generator,
+                swapchain,
+            }
         };
-        let mut version = Version { header: header(SWAPCHAIN_VERSION), version: 4 << 22 };
+        let mut version = Version {
+            header: header(SWAPCHAIN_VERSION),
+            version: 4 << 22,
+        };
         let mut provider = ProviderOverride {
-            header: Header { kind: OVERRIDE_VERSION, next: &mut version.header },
+            header: Header {
+                kind: OVERRIDE_VERSION,
+                next: &mut version.header,
+            },
             id: providers.swapchain,
         };
         let mut output = null_mut();
         let mut args = SwapchainDesc {
-            header: Header { kind: SWAPCHAIN_CREATE, next: &mut provider.header },
+            header: Header {
+                kind: SWAPCHAIN_CREATE,
+                next: &mut provider.header,
+            },
             output: &mut output,
             hwnd,
             desc,
@@ -631,7 +683,12 @@ impl Presentation {
             queue: queue.as_raw(),
         };
         let proxy = Context::create(api, &mut args.header)
-            .inspect_err(|code| tracing::warn!(code, "FidelityFX frame generation: no proxy swap chain; presenting without it"))
+            .inspect_err(|code| {
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: no proxy swap chain; presenting without it"
+                )
+            })
             .ok()?;
         if output.is_null() {
             return None;
@@ -640,16 +697,27 @@ impl Presentation {
         let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
         let proxy_provider = proxy.provider();
         if api.legacy_providers.is_none() && proxy_provider != "4.0.0" {
-            tracing::warn!(provider = proxy_provider, "FidelityFX frame generation: unexpected ML proxy provider; off");
+            tracing::warn!(
+                provider = proxy_provider,
+                "FidelityFX frame generation: unexpected ML proxy provider; off"
+            );
             return None;
         }
-        tracing::info!(provider = proxy_provider, "FidelityFX frame generation: proxy swap chain");
+        tracing::info!(
+            provider = proxy_provider,
+            "FidelityFX frame generation: proxy swap chain"
+        );
         if std::env::var_os("EPHEMERAL_FRAMEGEN_WAIT").is_some_and(|v| v == "1") {
             let code = proxy.wait_on_fence();
             if code == OK {
-                tracing::info!("FidelityFX frame generation: fence wait on (EPHEMERAL_FRAMEGEN_WAIT)");
+                tracing::info!(
+                    "FidelityFX frame generation: fence wait on (EPHEMERAL_FRAMEGEN_WAIT)"
+                );
             } else {
-                tracing::warn!(code, "FidelityFX frame generation: no fence wait; going on without it");
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: no fence wait; going on without it"
+                );
             }
         }
         Some((
@@ -715,7 +783,10 @@ impl Presentation {
                 DepthOrArraySize: 1,
                 MipLevels: 1,
                 Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
                 Flags: D3D12_RESOURCE_FLAG_NONE,
                 ..Default::default()
@@ -741,7 +812,10 @@ impl Presentation {
                             crate::host::retire_resource(old);
                         }
                         let screen = display;
-                        tracing::warn!(?screen, "FidelityFX frame generation: could not allocate HUD-less ring; continuing without HUD-less");
+                        tracing::warn!(
+                            ?screen,
+                            "FidelityFX frame generation: could not allocate HUD-less ring; continuing without HUD-less"
+                        );
                         return None;
                     }
                 }
@@ -755,10 +829,18 @@ impl Presentation {
         let (dst, dst_state) = &mut self.hudless_ring[slot];
         let mut pre = Vec::with_capacity(2);
         if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-            pre.push(crate::host::transition(source, source_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            pre.push(crate::host::transition(
+                source,
+                source_state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ));
         }
         if *dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
-            pre.push(crate::host::transition(dst, *dst_state, D3D12_RESOURCE_STATE_COPY_DEST));
+            pre.push(crate::host::transition(
+                dst,
+                *dst_state,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ));
         }
         // SAFETY: open command list and live resources.
         unsafe {
@@ -768,7 +850,11 @@ impl Presentation {
             copy.list.CopyResource(&*dst, source);
             let mut post = Vec::with_capacity(2);
             if source_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                post.push(crate::host::transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, source_state));
+                post.push(crate::host::transition(
+                    source,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    source_state,
+                ));
             }
             post.push(crate::host::transition(
                 dst,
@@ -789,8 +875,14 @@ impl Presentation {
             return;
         }
         if let Some(g) = &self.generator {
-            let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
-            let code = g.context.configure(&mut self.config(chain, false, [0; 2], empty));
+            let empty = Resource {
+                resource: null_mut(),
+                description: [0; 8],
+                state: 0,
+            };
+            let code = g
+                .context
+                .configure(&mut self.config(chain, false, [0; 2], empty));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
             }
@@ -800,7 +892,13 @@ impl Presentation {
         ACTIVE.store(false, Ordering::Relaxed);
     }
 
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2], hudless: Resource) -> Configure {
+    fn config(
+        &self,
+        chain: &IDXGISwapChain3,
+        armed: bool,
+        display: [u32; 2],
+        hudless: Resource,
+    ) -> Configure {
         let generator = self.generator.as_deref().filter(|_| armed);
         Configure {
             header: header(CONFIGURE),
@@ -808,7 +906,8 @@ impl Presentation {
             present_callback: null(),
             present_user: null_mut(),
             generate_callback: generator.map(|_| generate as Callback),
-            generate_user: generator.map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
+            generate_user: generator
+                .map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
             hudless,
@@ -836,7 +935,13 @@ impl Presentation {
             camera::clear();
         }
         let Some(input) = take_inputs()
-            .filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
+            .filter(|i| {
+                i.frame
+                    .render
+                    .into_iter()
+                    .zip(display)
+                    .all(|(r, d)| r > 0 && r <= d)
+            })
             .filter(|_| !PAUSED.load(Ordering::Relaxed))
         else {
             self.disable(chain);
@@ -855,7 +960,10 @@ impl Presentation {
                 );
             }
             let Some(pose) = input.pose else {
-                tracing::debug!(frame, "FidelityFX frame generation: no camera matching this upscale");
+                tracing::debug!(
+                    frame,
+                    "FidelityFX frame generation: no camera matching this upscale"
+                );
                 self.disable(chain);
                 return false;
             };
@@ -868,8 +976,14 @@ impl Presentation {
         if self.key != Some(key) {
             self.renew(chain, device, key);
         }
-        let Some(g) = &self.generator else { return false };
-        let empty = Resource { resource: null_mut(), description: [0; 8], state: 0 };
+        let Some(g) = &self.generator else {
+            return false;
+        };
+        let empty = Resource {
+            resource: null_mut(),
+            description: [0; 8],
+            state: 0,
+        };
         let mut hudless_active = false;
         let hudless_res = match hudless.filter(|_| !self.hudless_disabled) {
             Some(tex) => {
@@ -883,12 +997,19 @@ impl Presentation {
             }
             None => empty,
         };
-        let mut code = g.context.configure(&mut self.config(chain, true, display, hudless_res));
+        let mut code = g
+            .context
+            .configure(&mut self.config(chain, true, display, hudless_res));
         if code != OK && hudless_active {
-            tracing::warn!(code, "FidelityFX frame generation: configure with HUD-less failed; retrying without HUD-less");
+            tracing::warn!(
+                code,
+                "FidelityFX frame generation: configure with HUD-less failed; retrying without HUD-less"
+            );
             self.hudless_disabled = true;
             hudless_active = false;
-            code = g.context.configure(&mut self.config(chain, true, display, empty));
+            code = g
+                .context
+                .configure(&mut self.config(chain, true, display, empty));
         }
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
@@ -954,7 +1075,12 @@ impl Presentation {
     }
 
     /// A new generator for (display, render, flags).
-    fn renew(&mut self, chain: &IDXGISwapChain3, device: &ID3D12Device, key: ([u32; 2], [u32; 2], u32)) {
+    fn renew(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        device: &ID3D12Device,
+        key: ([u32; 2], [u32; 2], u32),
+    ) {
         self.disable(chain);
         self.generator = None;
         self.key = Some(key);
@@ -967,25 +1093,67 @@ impl Presentation {
         // SAFETY: the proxy swap chain is live; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
         let (screen, render, flags) = key;
-        let mut backend = BackendDx12 { header: header(BACKEND_DX12), device: device.as_raw() };
-        let mut version = Version { header: Header { kind: VERSION, next: &mut backend.header }, version: (4 << 22) | 2 };
+        let mut backend = BackendDx12 {
+            header: header(BACKEND_DX12),
+            device: device.as_raw(),
+        };
+        let mut version = Version {
+            header: Header {
+                kind: VERSION,
+                next: &mut backend.header,
+            },
+            version: (4 << 22) | 2,
+        };
         let mut provider = ProviderOverride {
-            header: Header { kind: OVERRIDE_VERSION, next: &mut version.header },
+            header: Header {
+                kind: OVERRIDE_VERSION,
+                next: &mut version.header,
+            },
             id: self.generator_provider,
         };
-        let mut args = Create { header: Header { kind: CREATE, next: &mut provider.header }, flags, display: screen, max_render: render, format: RGBA8_UNORM };
+        let mut args = Create {
+            header: Header {
+                kind: CREATE,
+                next: &mut provider.header,
+            },
+            flags,
+            display: screen,
+            max_render: render,
+            format: RGBA8_UNORM,
+        };
         match Context::create(self.api, &mut args.header) {
             Ok(context) => {
                 let provider = context.provider();
-                let expected = if ml_enabled() { provider == "4.0.2" } else { provider.starts_with("3.") };
-                if expected {
-                    tracing::info!(provider, ?screen, ?render, "FidelityFX frame generation: generator for the upscaled frames");
-                    self.generator = Some(Box::new(Generator { context, generated: AtomicU64::new(0), error: AtomicU32::new(0) }));
+                let expected = if ml_enabled() {
+                    provider == "4.0.2"
                 } else {
-                    tracing::warn!(provider, "FidelityFX frame generation: unexpected generator provider; off");
+                    provider.starts_with("3.")
+                };
+                if expected {
+                    tracing::info!(
+                        provider,
+                        ?screen,
+                        ?render,
+                        "FidelityFX frame generation: generator for the upscaled frames"
+                    );
+                    self.generator = Some(Box::new(Generator {
+                        context,
+                        generated: AtomicU64::new(0),
+                        error: AtomicU32::new(0),
+                    }));
+                } else {
+                    tracing::warn!(
+                        provider,
+                        "FidelityFX frame generation: unexpected generator provider; off"
+                    );
                 }
             }
-            Err(code) => tracing::warn!(code, ?screen, ?render, "FidelityFX frame generation: no generator"),
+            Err(code) => tracing::warn!(
+                code,
+                ?screen,
+                ?render,
+                "FidelityFX frame generation: no generator"
+            ),
         }
     }
 
@@ -1005,7 +1173,9 @@ impl Presentation {
             if !self.logged && self.continuous >= 2 && generated >= 3 {
                 let waited = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
                 // SAFETY: a live proxy swap chain with completed presents.
-                let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
+                let presents = unsafe { chain.GetLastPresentCount() }
+                    .unwrap_or(0)
+                    .saturating_sub(self.base_presents);
                 tracing::info!(
                     frame,
                     rendered = self.next_id,
@@ -1019,10 +1189,20 @@ impl Presentation {
                 self.last_logged_gen = generated;
             } else if self.logged && generated >= self.last_logged_gen + 100 {
                 // SAFETY: a live proxy swap chain with completed presents.
-                let presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0).saturating_sub(self.base_presents);
+                let presents = unsafe { chain.GetLastPresentCount() }
+                    .unwrap_or(0)
+                    .saturating_sub(self.base_presents);
                 let elapsed_s = self.first_gen_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                let display_fps = if elapsed_s > 0.1 { presents as f64 / elapsed_s } else { 0.0 };
-                let render_fps = if elapsed_s > 0.1 { self.next_id as f64 / elapsed_s } else { 0.0 };
+                let display_fps = if elapsed_s > 0.1 {
+                    presents as f64 / elapsed_s
+                } else {
+                    0.0
+                };
+                let render_fps = if elapsed_s > 0.1 {
+                    self.next_id as f64 / elapsed_s
+                } else {
+                    0.0
+                };
                 tracing::info!(
                     frame,
                     rendered = self.next_id,
@@ -1040,9 +1220,18 @@ impl Presentation {
 
 /// `copy` as frame generation reads it (compute read), moved there in
 /// `list` (`barriers` gets the transition, if any).
-fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) -> Resource {
+fn read(
+    list: &HostList,
+    copy: &Arc<HostTexture>,
+    description: [u32; 8],
+    barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+) -> Resource {
     barriers.extend(list.move_texture(copy, HOST_NON_PIXEL_SHADER_RESOURCE));
-    Resource { resource: copy.texture.as_raw(), description, state: FFX_COMPUTE_READ }
+    Resource {
+        resource: copy.texture.as_raw(),
+        description,
+        state: FFX_COMPUTE_READ,
+    }
 }
 
 #[cfg(test)]
@@ -1070,17 +1259,39 @@ mod tests {
         unsafe extern "C" fn configure(ctx: *mut *mut c_void, desc: *mut Header) -> u32 {
             // SAFETY: wait_on_fence passes its context's handle and a live KeyValue.
             let (ctx, desc) = unsafe { (*ctx, &*desc.cast::<KeyValue>()) };
-            if ctx as usize != 0x1000 || desc.header.kind != 0x30008 || !desc.header.next.is_null() || desc.key != 2 || desc.value != 0 {
+            if ctx as usize != 0x1000
+                || desc.header.kind != 0x30008
+                || !desc.header.next.is_null()
+                || desc.key != 2
+                || desc.value != 0
+            {
                 return 2;
             }
             // SAFETY: the payload of this key is a live FramePacingTuning.
             let t = unsafe { &*desc.ptr.cast::<FramePacingTuning>() };
-            let defaults = t.safety_margin_ms == 0.1 && t.variance_factor == 0.1 && !t.allow_hybrid_spin && t.hybrid_spin_time == 2;
-            if defaults && t.allow_wait_on_fence { OK } else { 3 }
+            let defaults = t.safety_margin_ms == 0.1
+                && t.variance_factor == 0.1
+                && !t.allow_hybrid_spin
+                && t.hybrid_spin_time == 2;
+            if defaults && t.allow_wait_on_fence {
+                OK
+            } else {
+                3
+            }
         }
 
-        static SDK: Api = Api { create, destroy, configure, query: refuse, dispatch: refuse, legacy_providers: None };
-        let proxy = Context { api: &SDK, handle: std::ptr::without_provenance_mut(0x1000) };
+        static SDK: Api = Api {
+            create,
+            destroy,
+            configure,
+            query: refuse,
+            dispatch: refuse,
+            legacy_providers: None,
+        };
+        let proxy = Context {
+            api: &SDK,
+            handle: std::ptr::without_provenance_mut(0x1000),
+        };
         assert_eq!(proxy.wait_on_fence(), OK);
     }
 
@@ -1089,7 +1300,8 @@ mod tests {
         unsafe extern "C" fn query(ctx: *mut *mut c_void, desc: *mut Header) -> u32 {
             // SAFETY: find_provider passes its live Versions descriptor.
             let versions = unsafe { &mut *desc.cast::<Versions>() };
-            if !ctx.is_null() || versions.header.kind != GET_VERSIONS || !versions.device.is_null() {
+            if !ctx.is_null() || versions.header.kind != GET_VERSIONS || !versions.device.is_null()
+            {
                 return 1;
             }
             let provider_id = match versions.effect {
@@ -1101,7 +1313,10 @@ mod tests {
             unsafe {
                 if versions.ids.is_null() && versions.names.is_null() {
                     *versions.count = 2;
-                } else if *versions.count == 2 && !versions.ids.is_null() && !versions.names.is_null() {
+                } else if *versions.count == 2
+                    && !versions.ids.is_null()
+                    && !versions.names.is_null()
+                {
                     *versions.ids = 40;
                     *versions.ids.add(1) = provider_id;
                     *versions.names = c"4.0.2".as_ptr();
@@ -1114,6 +1329,9 @@ mod tests {
         }
 
         assert_eq!(find_provider(query, CREATE, null_mut(), b"3."), Some(31));
-        assert_eq!(find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."), Some(32));
+        assert_eq!(
+            find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."),
+            Some(32)
+        );
     }
 }

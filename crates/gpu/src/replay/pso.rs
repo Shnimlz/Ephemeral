@@ -57,6 +57,7 @@ unsafe fn plain(kind: i32, at: *const c_void, size: usize) -> Part {
     // SAFETY: the caller's.
     Part::Plain {
         kind,
+        // SAFETY: The caller guarantees that `at` is readable for `size` bytes.
         data: Blob(unsafe { std::slice::from_raw_parts(at.cast::<u8>(), size) }.to_vec()),
     }
 }

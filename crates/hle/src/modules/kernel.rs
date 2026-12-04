@@ -420,6 +420,7 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
 /// title's workers wait by spinning, and on 8 logical processors 7 or 8 of
 /// them at "highest" left none for the threads they waited for, ours or the
 /// title's: freezes of 5 to 15 s (clean test of 30/11).
+#[cfg(any(windows, test))]
 fn title_priority(asked: i32, most: i32) -> i32 {
     const IDLE: i32 = -15;
     const HIGHEST: i32 = 2;
@@ -434,19 +435,28 @@ fn title_priority(asked: i32, most: i32) -> i32 {
 
 /// The most a title thread gets, `EPHEMERAL_TITLE_PRIORITY_MAX=<0..2>` (2, all
 /// it asks for, when not set).
+#[cfg(windows)]
 fn title_priority_max() -> i32 {
     static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        let asked = std::env::var("EPHEMERAL_TITLE_PRIORITY_MAX").ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let asked = std::env::var("EPHEMERAL_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok());
         asked.map_or(2, |v| v.clamp(0, 2))
     })
 }
 
 /// [`title_priority`].
+#[cfg(windows)]
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("EPHEMERAL_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority, title_priority_max()) };
+    let as_set = *AS_SET
+        .get_or_init(|| std::env::var_os("EPHEMERAL_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set {
+        priority
+    } else {
+        title_priority(priority, title_priority_max())
+    };
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -512,7 +522,10 @@ fn title_affinity_mode() -> TitleAffinityMode {
     static MODE: std::sync::OnceLock<TitleAffinityMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = parse_title_affinity(std::env::var("EPHEMERAL_TITLE_AFFINITY").ok().as_deref());
-        tracing::info!(?mode, "title thread affinity policy (EPHEMERAL_TITLE_AFFINITY)");
+        tracing::info!(
+            ?mode,
+            "title thread affinity policy (EPHEMERAL_TITLE_AFFINITY)"
+        );
         mode
     })
 }
@@ -617,11 +630,7 @@ fn steer_thread_physical(thread: *mut c_void, slot: usize) {
     }
 }
 
-fn assign_physical_slot(
-    entry: &mut ShadowPlacement,
-    hint: Option<usize>,
-    thread: *mut c_void,
-) {
+fn assign_physical_slot(entry: &mut ShadowPlacement, hint: Option<usize>, thread: *mut c_void) {
     if title_affinity_mode() != TitleAffinityMode::Physical {
         return;
     }
@@ -842,6 +851,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            #[cfg(windows)]
             hle_export!(SetThreadPriority),
             hle_export!(SetThreadGroupAffinity),
             hle_export!(GetThreadGroupAffinity),
@@ -987,6 +997,7 @@ mod host {
         }
         // SAFETY: plain current-thread queries.
         if thread == unsafe { GetCurrentThread() } {
+            // SAFETY: The query takes no pointers and returns the calling thread's ID.
             return Some(u64::from(unsafe { GetCurrentThreadId() }));
         }
         Some((1u64 << 63) | (thread as usize as u64))
@@ -1239,10 +1250,7 @@ mod host {
         0
     }
 
-    pub(super) fn get_thread_group_affinity(
-        _: *mut c_void,
-        _: *mut super::GroupAffinity,
-    ) -> i32 {
+    pub(super) fn get_thread_group_affinity(_: *mut c_void, _: *mut super::GroupAffinity) -> i32 {
         0
     }
 
@@ -1282,16 +1290,19 @@ mod tests {
         let given = |most| [-15, -2, -1, 0, 1, 2, 15].map(|asked| title_priority(asked, most));
         assert_eq!(given(2), [-1, -1, -1, 0, 1, 2, 15]);
         assert_eq!(given(0), [-1, -1, -1, 0, 0, 0, 15]);
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
-        std::thread::spawn(|| {
-            // SAFETY: plain calls on this thread.
-            let thread = unsafe { GetCurrentThread() };
-            assert_eq!(SetThreadPriority(thread, -15), 1);
-            // SAFETY: as above.
-            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
-        })
-        .join()
-        .unwrap();
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            std::thread::spawn(|| {
+                // SAFETY: plain calls on this thread.
+                let thread = unsafe { GetCurrentThread() };
+                assert_eq!(SetThreadPriority(thread, -15), 1);
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]
@@ -1453,13 +1464,19 @@ mod tests {
         // Distinct console cores 0..6 map onto distinct physical slots 0..6.
         let rr = std::sync::atomic::AtomicUsize::new(0);
         for k in 0..6usize {
-            assert_eq!(pick_physical_slot(None, single_core_hint(1 << k), 6, &rr), k);
+            assert_eq!(
+                pick_physical_slot(None, single_core_hint(1 << k), 6, &rr),
+                k
+            );
         }
         // Broad masks spread round-robin across physical cores and stay sticky per thread.
         let s0 = pick_physical_slot(None, single_core_hint(0x3f), 6, &rr);
         let s1 = pick_physical_slot(None, single_core_hint(0x3f), 6, &rr);
         assert_ne!(s0, s1);
-        assert_eq!(pick_physical_slot(Some(s0), single_core_hint(0x3f), 6, &rr), s0);
+        assert_eq!(
+            pick_physical_slot(Some(s0), single_core_hint(0x3f), 6, &rr),
+            s0
+        );
 
         // Verify API-set resolution catches processtopology and processthreads imports.
         for dll in [

@@ -824,21 +824,33 @@ mod tests {
     fn paired_half_survives_an_overwrite_only_when_it_can_be_read() {
         for (changed_exec, reads_destination) in [(false, false), (true, false), (false, true)] {
             let mut code = vec![
-                0xD742_0002, 0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
-                0xD75A_0003, 0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+                0xD742_0002,
+                0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+                0xD75A_0003,
+                0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
             ];
             if changed_exec {
                 code.push(0xBEFE_0404); // s_mov_b64 exec, s[4:5]
             }
             let source = if reads_destination { 2 } else { 0 };
             code.extend([0xC808_0000 | source, S_ENDPGM]);
-            let native = pixel(vec![PsInput { fp16: true, ..TEXCOORD }], 2);
+            let native = pixel(
+                vec![PsInput {
+                    fp16: true,
+                    ..TEXCOORD
+                }],
+                2,
+            );
             let io = raise(&program(&code), &native).unwrap();
             assert!(
-                io.interps.iter().any(|(_, i)| matches!(i, Interp::Interpolated { .. }))
+                io.interps
+                    .iter()
+                    .any(|(_, i)| matches!(i, Interp::Interpolated { .. }))
             );
             assert_eq!(
-                io.interps.iter().any(|(site, i)| *site == (0, 0) && matches!(i, Interp::Weighted { .. })),
+                io.interps
+                    .iter()
+                    .any(|(site, i)| *site == (0, 0) && matches!(i, Interp::Weighted { .. })),
                 changed_exec || reads_destination,
             );
         }

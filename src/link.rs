@@ -95,7 +95,7 @@ pub fn check(path: &std::path::Path) -> io::Result<bool> {
 
     impl Drop for Library {
         fn drop(&mut self) {
-            // The handle owns one successful LoadLibraryExA reference.
+            // SAFETY: the handle owns one successful LoadLibraryExA reference.
             let _ = unsafe { FreeLibrary(self.0) };
         }
     }
@@ -113,7 +113,7 @@ pub fn check(path: &std::path::Path) -> io::Result<bool> {
             .entry(dll.clone())
             .or_insert_with(|| {
                 let name = std::ffi::CString::new(dll).ok()?;
-                // Only a DLL basename accepted by system_name reaches the OS loader.
+                // SAFETY: the NUL-terminated DLL basename lives through this System32 lookup.
                 unsafe {
                     LoadLibraryExA(
                         PCSTR(name.as_ptr().cast()),
@@ -128,11 +128,11 @@ pub fn check(path: &std::path::Path) -> io::Result<bool> {
         let procedure = match symbol {
             Symbol::Name(name) => {
                 let name = std::ffi::CString::new(*name).ok()?;
-                // The module and the NUL-terminated name live through the call.
+                // SAFETY: the module and the NUL-terminated name live through the call.
                 unsafe { GetProcAddress(module.0, PCSTR(name.as_ptr().cast())) }
             }
             Symbol::Ordinal(ordinal) => {
-                // Win32 accepts a low-word ordinal in place of a string pointer.
+                // SAFETY: the module is live and Win32 accepts a low-word ordinal.
                 unsafe { GetProcAddress(module.0, PCSTR(usize::from(*ordinal) as *const u8)) }
             }
         };

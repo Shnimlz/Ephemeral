@@ -10,9 +10,9 @@ pub fn play(exe: &std::path::Path) -> Result<(), String> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn launch(exe: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
-    use std::sync::Arc;
     use ephemeral_hle::{HleResolver, HostPolicy};
     use ephemeral_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
+    use std::sync::Arc;
 
     ensure!(
         std::arch::is_x86_feature_detected!("avx2"),
@@ -28,7 +28,8 @@ fn launch(exe: &std::path::Path) -> anyhow::Result<()> {
     let image = ephemeral_loader::load(&prepared, &images)?;
     if std::env::var("EPHEMERAL_SKIP_INT3").as_deref() == Ok("1") {
         const LOOKUP_BREAKPOINT: usize = 0x3e42541;
-        const VERIFIED_IMAGE: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        const VERIFIED_IMAGE: &str =
+            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         ensure!(
             prepared.original_hash.to_hex().as_str() == VERIFIED_IMAGE,
             "EPHEMERAL_SKIP_INT3 requiere la revisión verificada del ejecutable"
@@ -93,7 +94,7 @@ fn launch(exe: &std::path::Path) -> anyhow::Result<()> {
     ephemeral_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|error| format!("{error:#}"))
     }));
-    // The loader owns the valid mapped images and their bound import tables.
+    // SAFETY: the executable and every DLL in `dlls` had their imports bound above.
     let thread = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = thread
         .join()

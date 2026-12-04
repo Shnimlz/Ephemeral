@@ -38,7 +38,11 @@ pub(crate) fn no_back() -> bool {
 fn no_back_min() -> usize {
     static MIN: OnceLock<usize> = OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("EPHEMERAL_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1024) << 10
+        std::env::var("EPHEMERAL_WC_NO_BACK_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024)
+            << 10
     })
 }
 
@@ -68,7 +72,12 @@ pub(crate) fn unwatched(bytes: u64) {
 /// written or not (`Shadow::copy_stale`); with nothing copied back that
 /// would put title memory's old bytes over what shaders wrote at the ends.
 /// The caller declares the ends as before.
-pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool) -> Option<(usize, usize)> {
+pub(crate) fn skip_back(
+    address: usize,
+    len: usize,
+    carded: bool,
+    watched: bool,
+) -> Option<(usize, usize)> {
     if !no_back() || len == 0 || !write_combined(address) || !write_combined(address + len - 1) {
         return None;
     }
@@ -76,7 +85,10 @@ pub(crate) fn skip_back(address: usize, len: usize, carded: bool, watched: bool)
         SKIPPED[i].fetch_add(1, Ordering::Relaxed);
         SKIPPED[i + 1].fetch_add(len as u64, Ordering::Relaxed);
     };
-    let (from, to) = (address.next_multiple_of(crate::watch::PAGE), (address + len) / crate::watch::PAGE * crate::watch::PAGE);
+    let (from, to) = (
+        address.next_multiple_of(crate::watch::PAGE),
+        (address + len) / crate::watch::PAGE * crate::watch::PAGE,
+    );
     if len < no_back_min() || from >= to {
         count(2, len);
         return None;
@@ -118,9 +130,20 @@ impl Ranges {
     }
 
     /// The ranges that overlap `[from, to)`.
-    pub(crate) fn overlapping(&self, from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let first = self.0.range(..from).next_back().filter(|(_, e)| **e > from).map(|(&s, &e)| (s, e));
-        first.into_iter().chain(self.0.range(from..to).map(|(&s, &e)| (s, e)))
+    pub(crate) fn overlapping(
+        &self,
+        from: usize,
+        to: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let first = self
+            .0
+            .range(..from)
+            .next_back()
+            .filter(|(_, e)| **e > from)
+            .map(|(&s, &e)| (s, e));
+        first
+            .into_iter()
+            .chain(self.0.range(from..to).map(|(&s, &e)| (s, e)))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -141,7 +164,12 @@ pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
         return;
     }
     let mut map = ranges().write().unwrap_or_else(|e| e.into_inner());
-    insert(&mut map, at, at.saturating_add(len), protect & WRITE_COMBINED != 0);
+    insert(
+        &mut map,
+        at,
+        at.saturating_add(len),
+        protect & WRITE_COMBINED != 0,
+    );
 }
 
 /// Puts `[from, to)` as `wc`, cutting what it overlaps.
@@ -178,8 +206,16 @@ pub(crate) fn line(frames: f64) {
     if !no_back() {
         return;
     }
-    let [n, bytes, small, small_bytes, kept_unwatched, kept_uncarded, unwatched, unwatched_bytes] =
-        std::array::from_fn(|i| SKIPPED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    let [
+        n,
+        bytes,
+        small,
+        small_bytes,
+        kept_unwatched,
+        kept_uncarded,
+        unwatched,
+        unwatched_bytes,
+    ] = std::array::from_fn(|i| SKIPPED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
     tracing::info!(
         "shaders' writes into write-combined title memory left on the card (EPHEMERAL_WC_NO_BACK, under {} KiB kept), \
          per frame: {n:.0} declarations, {:.1} MB declared (a range counted each time it is declared); \
@@ -205,10 +241,24 @@ mod tests {
         insert(&mut map, 0x1000, 0x9000, false);
         insert(&mut map, 0x3000, 0x5000, true);
         let got: Vec<_> = map.iter().map(|(&s, &(e, k))| (s, e, k)).collect();
-        assert_eq!(got, [(0x1000, 0x3000, false), (0x3000, 0x5000, true), (0x5000, 0x9000, false)]);
+        assert_eq!(
+            got,
+            [
+                (0x1000, 0x3000, false),
+                (0x3000, 0x5000, true),
+                (0x5000, 0x9000, false)
+            ]
+        );
         insert(&mut map, 0x2000, 0x6000, false);
         let got: Vec<_> = map.iter().map(|(&s, &(e, k))| (s, e, k)).collect();
-        assert_eq!(got, [(0x1000, 0x2000, false), (0x2000, 0x6000, false), (0x6000, 0x9000, false)]);
+        assert_eq!(
+            got,
+            [
+                (0x1000, 0x2000, false),
+                (0x2000, 0x6000, false),
+                (0x6000, 0x9000, false)
+            ]
+        );
     }
 
     #[test]
@@ -218,11 +268,23 @@ mod tests {
         r.add(30, 40);
         r.add(20, 25);
         r.add(12, 15);
-        assert_eq!(r.0.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), [(10, 25), (30, 40)]);
+        assert_eq!(
+            r.0.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(),
+            [(10, 25), (30, 40)]
+        );
         assert_eq!(r.overlapping(0, 11).collect::<Vec<_>>(), [(10, 25)]);
-        assert_eq!(r.overlapping(25, 30).collect::<Vec<_>>(), Vec::<(usize, usize)>::new());
-        assert_eq!(r.overlapping(24, 31).collect::<Vec<_>>(), [(10, 25), (30, 40)]);
+        assert_eq!(
+            r.overlapping(25, 30).collect::<Vec<_>>(),
+            Vec::<(usize, usize)>::new()
+        );
+        assert_eq!(
+            r.overlapping(24, 31).collect::<Vec<_>>(),
+            [(10, 25), (30, 40)]
+        );
         r.add(5, 50);
-        assert_eq!(r.0.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(), [(5, 50)]);
+        assert_eq!(
+            r.0.iter().map(|(&s, &e)| (s, e)).collect::<Vec<_>>(),
+            [(5, 50)]
+        );
     }
 }

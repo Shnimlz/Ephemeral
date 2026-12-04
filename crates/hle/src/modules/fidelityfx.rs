@@ -218,7 +218,11 @@ fn registered(context: *mut *mut c_void) -> Option<Arc<Context>> {
     }
     // SAFETY: the title passes its context slot.
     let handle = unsafe { *context } as usize;
-    CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned()
+    CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned()
 }
 
 fn fits(extent: [u32; 2], maximum: [u32; 2]) -> bool {
@@ -270,7 +274,11 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
         && matches!(mode.as_str(), "1" | "4")
     {
         match ephemeral_gpu::external::use_frame_generation(dir, mode == "4") {
-            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+            Ok(dll) => tracing::info!(
+                dll,
+                mode,
+                "FidelityFX: frame generation on the title's upscaled frames"
+            ),
             Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
         }
     }
@@ -408,7 +416,11 @@ fn choose(offered: Vec<(u64, String)>) -> Result<(u64, String), String> {
             let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
             Err(format!(
                 "the SDK offers this adapter neither FSR 4.1.2 nor FSR 3.1 (offered: {}); run without EPHEMERAL_FSR_PC=1",
-                if names.is_empty() { "nothing".into() } else { names.join(", ") }
+                if names.is_empty() {
+                    "nothing".into()
+                } else {
+                    names.join(", ")
+                }
             ))
         }
     }
@@ -529,6 +541,7 @@ extern "C" fn ffxCreateContext(
         "FidelityFX: upscaler context on the host"
     );
     CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        // SAFETY: A successful create initialized the handle in the caller's output slot.
         unsafe { *context } as usize,
         Arc::new(Context {
             live: Mutex::new(true),
@@ -573,6 +586,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     if !later {
         ephemeral_gpu::external::finish_submitted();
     }
+    // SAFETY: Passes the caller's context slot and allocator to the matching host destroy function.
     let code = unsafe { (host.destroy)(context, memory) };
     if code == OK {
         *live = false;
@@ -591,7 +605,9 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let ctx = registered(context);
-    let _held = ctx.as_ref().map(|c| c.live.lock().unwrap_or_else(|e| e.into_inner()));
+    let _held = ctx
+        .as_ref()
+        .map(|c| c.live.lock().unwrap_or_else(|e| e.into_inner()));
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
@@ -605,19 +621,25 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         return PARAMETER;
     }
     let ctx = registered(context);
-    let _held = ctx.as_ref().map(|c| c.live.lock().unwrap_or_else(|e| e.into_inner()));
+    let _held = ctx
+        .as_ref()
+        .map(|c| c.live.lock().unwrap_or_else(|e| e.into_inner()));
     // SAFETY: the title passes a description.
     let kind = unsafe { (*desc).kind };
     // Substitute the native device; the SDK returns values through the
     // title's original output pointers in both request structures.
     if kind == GET_VERSIONS {
+        // SAFETY: The version tag identifies a readable GetVersions descriptor from the caller.
         let mut query = unsafe { *desc.cast::<GetVersions>() };
         query.device = host.device.as_raw();
+        // SAFETY: the typed local descriptor is live and the context is the caller's.
         return unsafe { (host.query)(context, &mut query.header) };
     }
     if kind == MEMORY_USAGE_WITH_DEVICE {
+        // SAFETY: The query tag identifies a readable MemoryUsageWithDevice descriptor from the caller.
         let mut query = unsafe { *desc.cast::<MemoryUsageWithDevice>() };
         query.device = host.device.as_raw();
+        // SAFETY: the typed local descriptor is live and the context is the caller's.
         return unsafe { (host.query)(context, &mut query.header) };
     }
     // SAFETY: as above.
@@ -743,7 +765,10 @@ fn dispatch_later(
         .then_some(OK)
     } else {
         // A chain after the description is title memory that may be gone later.
-        once!(info, "FidelityFX: a dispatch description has a chain; it is recorded at the call");
+        once!(
+            info,
+            "FidelityFX: a dispatch description has a chain; it is recorded at the call"
+        );
         ephemeral_gpu::external::record(list, run)
     };
     code.unwrap_or_else(|| {
@@ -796,6 +821,7 @@ fn record_dispatch(
             );
             return PARAMETER;
         };
+        // SAFETY: The retrieved host texture is a live COM resource.
         let desc = unsafe { texture.GetDesc() };
         backing_extents[index] = Some((desc.Width, desc.Height));
         let needed = minimum_extent(
@@ -842,7 +868,8 @@ fn record_dispatch(
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
         {
-            static DISPATCH_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static DISPATCH_COUNT: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
             let n = DISPATCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n == 120 || n.is_multiple_of(300) {
                 let f = |i: usize| f32::from_bits(title.settings[i]);
@@ -1017,21 +1044,43 @@ mod tests {
     }
 
     fn offered(names: &[&str]) -> Vec<(u64, String)> {
-        names.iter().zip(1..).map(|(name, id)| (id, name.to_string())).collect()
+        names
+            .iter()
+            .zip(1..)
+            .map(|(name, id)| (id, name.to_string()))
+            .collect()
     }
 
     /// FSR 4.1.2 where the SDK offers it; otherwise the newest 3.1, which
     /// is what a card without FSR 4 is offered; with neither, said so.
     #[test]
     fn the_provider_is_4_1_2_or_else_the_newest_3_1() {
-        assert_eq!(choose(offered(&["3.1.5", "4.1.2", "2.3.4"])), Ok((2, "4.1.2".into())));
-        assert_eq!(choose(offered(&["4.1.2 (ML)", "3.1.5"])), Ok((1, "4.1.2 (ML)".into())));
-        assert_eq!(choose(offered(&["2.3.4", "3.1.4", "3.1.5"])), Ok((3, "3.1.5".into())));
-        assert_eq!(choose(offered(&["3.1.10", "3.1.9"])), Ok((1, "3.1.10".into())));
+        assert_eq!(
+            choose(offered(&["3.1.5", "4.1.2", "2.3.4"])),
+            Ok((2, "4.1.2".into()))
+        );
+        assert_eq!(
+            choose(offered(&["4.1.2 (ML)", "3.1.5"])),
+            Ok((1, "4.1.2 (ML)".into()))
+        );
+        assert_eq!(
+            choose(offered(&["2.3.4", "3.1.4", "3.1.5"])),
+            Ok((3, "3.1.5".into()))
+        );
+        assert_eq!(
+            choose(offered(&["3.1.10", "3.1.9"])),
+            Ok((1, "3.1.10".into()))
+        );
         // Other versions are not taken for either.
-        assert_eq!(choose(offered(&["4.1.20", "3.1.5", "3.10.0"])), Ok((2, "3.1.5".into())));
+        assert_eq!(
+            choose(offered(&["4.1.20", "3.1.5", "3.10.0"])),
+            Ok((2, "3.1.5".into()))
+        );
         let none = choose(offered(&["2.3.4", "4.0.3"])).unwrap_err();
-        assert!(none.contains("2.3.4, 4.0.3") && none.contains("EPHEMERAL_FSR_PC"), "{none}");
+        assert!(
+            none.contains("2.3.4, 4.0.3") && none.contains("EPHEMERAL_FSR_PC"),
+            "{none}"
+        );
         assert!(choose(Vec::new()).unwrap_err().contains("nothing"));
         assert_eq!(fsr_3_1_patch("3.1.5"), Some(5));
         assert_eq!(fsr_3_1_patch("3.1.5-beta"), Some(5));

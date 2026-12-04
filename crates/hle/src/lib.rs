@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+#[cfg(windows)]
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use ephemeral_gpu::frame_phase;
@@ -20,13 +21,13 @@ pub mod modules;
 mod registry;
 pub mod runtime;
 
-pub use host::HostPolicy;
-pub use registry::{HleExport, HleModule, registry};
 pub use ephemeral_gpu::console;
-#[cfg(windows)]
-pub use ephemeral_gpu::set_title_dir;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use ephemeral_gpu::replay;
+#[cfg(windows)]
+pub use ephemeral_gpu::set_title_dir;
+pub use host::HostPolicy;
+pub use registry::{HleExport, HleModule, registry};
 
 #[cfg(windows)]
 pub use ephemeral_gpu::pipeline::known as known_pipelines;

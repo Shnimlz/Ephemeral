@@ -65,13 +65,18 @@ const LINES: usize = 7168;
 const PLAIN: usize = 0;
 const SUSPECT: usize = 1;
 const OTHER: usize = 2;
-const KINDS: [&str; 3] = ["plain landing", "piece whose last fetch was suspect", "other"];
+const KINDS: [&str; 3] = [
+    "plain landing",
+    "piece whose last fetch was suspect",
+    "other",
+];
 const ALONE: usize = 0;
 const OVERLAP: usize = 1;
 const UNKNOWN: usize = 2;
 const CLASSES: [&str; 3] = ["title alone", "overlap", "unknown"];
 /// Said where no fetch was ever checked: none can be suspect then.
-const UNCHECKED: &str = "suspect fetches not checked (EPHEMERAL_FETCH_CHECK=1 does, on the copy queue)";
+const UNCHECKED: &str =
+    "suspect fetches not checked (EPHEMERAL_FETCH_CHECK=1 does, on the copy queue)";
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -84,7 +89,8 @@ static LOOKED: AtomicU64 = AtomicU64::new(0);
 static LOST: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 
 /// What landings put in title memory.
-static LANDINGS: LazyLock<[Mutex<Landings>; 64]> = LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+static LANDINGS: LazyLock<[Mutex<Landings>; 64]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
 
 /// Whether fetches are checked (`crate::host`'s `torn`).
 static CHECKED: AtomicBool = AtomicBool::new(false);
@@ -113,13 +119,22 @@ struct Line {
 
 impl Line {
     fn put(&mut self, id: u64, bits: u64, from: usize, now: &[u8]) {
-        for (i, &n) in now.iter().enumerate().filter(|(i, _)| bits >> (from + i) & 1 != 0) {
+        for (i, &n) in now
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| bits >> (from + i) & 1 != 0)
+        {
             self.bytes[from + i] = n;
         }
         self.by.iter_mut().for_each(|by| by.1 &= !bits);
         self.gone &= !bits;
         self.more &= !bits;
-        match self.by.iter_mut().find(|by| by.0 == id || by.1 == 0).filter(|_| id != 0) {
+        match self
+            .by
+            .iter_mut()
+            .find(|by| by.0 == id || by.1 == 0)
+            .filter(|_| id != 0)
+        {
             Some(by) => *by = (id, by.1 | bits),
             None => self.more |= bits,
         }
@@ -150,17 +165,32 @@ struct Landings {
 
 impl Landings {
     fn line(&self, at: usize) -> Line {
-        self.young.get(&at).or_else(|| self.old.get(&at)).copied().unwrap_or_else(|| {
-            let gone = self.gone.get(&(at / PAGE)).is_some_and(|lines| lines >> (at % PAGE / LINE) & 1 != 0);
-            Line { bytes: [0; LINE], by: [(0, 0); 3], more: 0, gone: if gone { u64::MAX } else { 0 } }
-        })
+        self.young
+            .get(&at)
+            .or_else(|| self.old.get(&at))
+            .copied()
+            .unwrap_or_else(|| {
+                let gone = self
+                    .gone
+                    .get(&(at / PAGE))
+                    .is_some_and(|lines| lines >> (at % PAGE / LINE) & 1 != 0);
+                Line {
+                    bytes: [0; LINE],
+                    by: [(0, 0); 3],
+                    more: 0,
+                    gone: if gone { u64::MAX } else { 0 },
+                }
+            })
     }
 
     /// A line that is not among the newest (any more).
     fn keep(&mut self, at: usize, line: Line) {
         if self.young.len() >= LINES {
             let forgotten = std::mem::replace(&mut self.old, std::mem::take(&mut self.young));
-            for at in forgotten.into_keys().filter(|at| !self.old.contains_key(at)) {
+            for at in forgotten
+                .into_keys()
+                .filter(|at| !self.old.contains_key(at))
+            {
                 *self.gone.entry(at / PAGE).or_default() |= 1 << (at % PAGE / LINE);
             }
         }
@@ -169,7 +199,9 @@ impl Landings {
 }
 
 fn landings(at: usize) -> std::sync::MutexGuard<'static, Landings> {
-    LANDINGS[at / (16 * PAGE) % LANDINGS.len()].lock().unwrap_or_else(|e| e.into_inner())
+    LANDINGS[at / (16 * PAGE) % LANDINGS.len()]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// Copy `id` is about to land `now` at `at`: what it changes is kept.
@@ -180,7 +212,9 @@ fn landed(id: u64, at: usize, now: &[u8], held: &[u8], title: &[u8]) {
         let to = (from + LINE - first).min(now.len());
         if now[from..to] != held[from..to] {
             // (Title memory that has the byte already: the landing is not why.)
-            let bits = (from..to).filter(|&i| now[i] != held[i] && now[i] != title[i]).fold(0, |bits, i| bits | 1 << (first + i - from));
+            let bits = (from..to)
+                .filter(|&i| now[i] != held[i] && now[i] != title[i])
+                .fold(0, |bits, i| bits | 1 << (first + i - from));
             if bits != 0 {
                 let line = at + from - first;
                 let mut shard = landings(line);
@@ -218,10 +252,15 @@ fn explain(at: usize, now: &[u8], held: &[u8], title: &[u8], me: u64) -> ([u64; 
     });
     // The same memory at other addresses.
     let block = at / (16 * PAGE) * (16 * PAGE);
-    let elsewhere: Vec<usize> = crate::inplace::shown_elsewhere(block, page + PAGE).into_iter().flat_map(|(_, views)| views).collect();
+    let elsewhere: Vec<usize> = crate::inplace::shown_elsewhere(block, page + PAGE)
+        .into_iter()
+        .flat_map(|(_, views)| views)
+        .collect();
     for view in &elsewhere {
         let there = view + (page - block);
-        known &= crate::shadow::live_in(there, there + PAGE, &mut |_, shadow| known &= !shadow.in_place());
+        known &= crate::shadow::live_in(there, there + PAGE, &mut |_, shadow| {
+            known &= !shadow.in_place()
+        });
     }
     let line_at = |line: usize| landings(line).line(line);
     let mut bytes = [0; 3];
@@ -234,18 +273,32 @@ fn explain(at: usize, now: &[u8], held: &[u8], title: &[u8], me: u64) -> ([u64; 
         let line = at + i - byte;
         let (_, here, others) = match &mut kept {
             Some(kept) if kept.0 == line => kept,
-            kept => kept.insert((line, line_at(line), elsewhere.iter().map(|view| line_at(view + (line - block))).collect())),
+            kept => kept.insert((
+                line,
+                line_at(line),
+                elsewhere
+                    .iter()
+                    .map(|view| line_at(view + (line - block)))
+                    .collect(),
+            )),
         };
         let class = here.class(byte, t, me);
         // (A landing that put the same by another view may be why.)
         let sure = known && others.iter().all(|other| other.class(byte, t, me) == ALONE);
-        bytes[if class == ALONE && !sure { UNKNOWN } else { class }] += 1;
+        bytes[if class == ALONE && !sure {
+            UNKNOWN
+        } else {
+            class
+        }] += 1;
     }
     (bytes, region)
 }
 
 fn by_class([alone, overlap, unknown]: [u64; 3]) -> String {
-    format!("{} {alone}, {} {overlap}, {} {unknown}", CLASSES[ALONE], CLASSES[OVERLAP], CLASSES[UNKNOWN])
+    format!(
+        "{} {alone}, {} {overlap}, {} {unknown}",
+        CLASSES[ALONE], CLASSES[OVERLAP], CLASSES[UNKNOWN]
+    )
 }
 
 /// A page that lost title writes.
@@ -269,7 +322,11 @@ impl Hot {
         format!(
             "{:#x}{}: {} bytes ({}) in {} times, {first:.1} s to {last:.1} s (now {now:.1} s), last from {:#x}, {}, {what} {start:#x}+{len:#x}",
             page * PAGE,
-            if LOW.contains(&(page * PAGE)) { " (low graphics heap)" } else { "" },
+            if LOW.contains(&(page * PAGE)) {
+                " (low graphics heap)"
+            } else {
+                ""
+            },
             self.bytes.iter().sum::<u64>(),
             by_class(self.bytes),
             self.times,
@@ -310,16 +367,36 @@ struct Ring {
 
 impl Ring {
     const fn new() -> Ring {
-        Ring { places: VecDeque::new(), events: 0, dropped: 0, hot: BTreeMap::new(), cold: 0 }
+        Ring {
+            places: VecDeque::new(),
+            events: 0,
+            dropped: 0,
+            hot: BTreeMap::new(),
+            cold: 0,
+        }
     }
 
-    fn heat(&mut self, kind: usize, at: usize, bytes: [u64; 3], ms: u64, copy: (&'static str, u64, u64)) {
+    fn heat(
+        &mut self,
+        kind: usize,
+        at: usize,
+        bytes: [u64; 3],
+        ms: u64,
+        copy: (&'static str, u64, u64),
+    ) {
         let key = (kind, at / PAGE);
         if self.hot.len() >= HOT && !LOW.contains(&at) && !self.hot.contains_key(&key) {
             self.cold += 1;
             return;
         }
-        let hot = self.hot.entry(key).or_insert(Hot { bytes: [0; 3], times: 0, first: ms, last: ms, at, copy });
+        let hot = self.hot.entry(key).or_insert(Hot {
+            bytes: [0; 3],
+            times: 0,
+            first: ms,
+            last: ms,
+            at,
+            copy,
+        });
         (0..3).for_each(|class| hot.bytes[class] += bytes[class]);
         hot.times += 1;
         (hot.last, hot.at, hot.copy) = (ms, at, copy);
@@ -371,7 +448,9 @@ impl Ring {
     fn near(&self, addresses: &[usize], now: u64, checked: bool) -> String {
         // (Any place that made room was last seen before every one kept.)
         let since = match self.places.front() {
-            Some(e) if self.dropped > 0 => format!("only the last {} ms are here", now.saturating_sub(e.ms)),
+            Some(e) if self.dropped > 0 => {
+                format!("only the last {} ms are here", now.saturating_sub(e.ms))
+            }
             _ => "all since the start are here".into(),
         };
         let mut text = format!(
@@ -385,13 +464,18 @@ impl Ring {
         );
         let mut none = true;
         for e in self.places.iter().rev() {
-            let away = |a: usize| e.at.saturating_sub(a).max(a.saturating_sub(e.at + e.len - 1));
+            let away = |a: usize| {
+                e.at.saturating_sub(a)
+                    .max(a.saturating_sub(e.at + e.len - 1))
+            };
             let Some(&address) = addresses.iter().min_by_key(|&&a| away(a)) else {
                 continue;
             };
             if away(address) <= NEAR {
                 none = false;
-                let told = e.since_told.map_or("no fence told before".into(), |ms| format!("{ms} ms after some fence was last told"));
+                let told = e.since_told.map_or("no fence told before".into(), |ms| {
+                    format!("{ms} ms after some fence was last told")
+                });
                 text.push_str(&format!(
                     "  title write lost to a landing: {:#x}+{:#x} ({} times; last {:#x}+{:#x}, {} bytes of it, {} ms ago, {}, in a landing \
                      of flights up to {} (0: not the relay's), {told}), {:#x} from {address:#x}\n",
@@ -409,14 +493,23 @@ impl Ring {
             }
         }
         if none {
-            text.push_str("  title writes lost to landings: none of the places kept is near a register\n");
+            text.push_str(
+                "  title writes lost to landings: none of the places kept is near a register\n",
+            );
         }
         for (&(kind, page), hot) in &self.hot {
             let at = page * PAGE;
             let away = |a: usize| at.saturating_sub(a).max(a.saturating_sub(at + PAGE - 1));
-            if let Some(&address) = addresses.iter().min_by_key(|&&a| away(a)).filter(|&&a| away(a) <= NEAR) {
+            if let Some(&address) = addresses
+                .iter()
+                .min_by_key(|&&a| away(a))
+                .filter(|&&a| away(a) <= NEAR)
+            {
                 let line = hot.line(kind, page, now);
-                text.push_str(&format!("  title writes lost to landings, page {line}, {:#x} from {address:#x}\n", away(address)));
+                text.push_str(&format!(
+                    "  title writes lost to landings, page {line}, {:#x} from {address:#x}\n",
+                    away(address)
+                ));
             }
         }
         text.push_str(&self.top(now));
@@ -430,9 +523,10 @@ pub fn near(addresses: &[usize]) -> String {
     if !on() {
         return String::new();
     }
-    RING.try_lock().map_or("  title writes lost to landings: the places kept were in use, not read\n".into(), |ring| {
-        ring.near(addresses, crate::host::now_ms(), CHECKED.load(Relaxed))
-    })
+    RING.try_lock().map_or(
+        "  title writes lost to landings: the places kept were in use, not read\n".into(),
+        |ring| ring.near(addresses, crate::host::now_ms(), CHECKED.load(Relaxed)),
+    )
 }
 
 /// A landing begins; `flight` is the last of it.
@@ -465,9 +559,14 @@ fn lost(at: usize, now: &[u8], held: &[u8], title: &[u8]) -> Vec<(usize, usize, 
     let mut from = 0;
     while from < now.len() {
         let to = (from + LINE - (at + from) % LINE).min(now.len());
-        let each = now[from..to].iter().zip(&held[from..to]).zip(&title[from..to]);
+        let each = now[from..to]
+            .iter()
+            .zip(&held[from..to])
+            .zip(&title[from..to]);
         // (No branch, at most 64 of them: the compiler does 16 at a time.)
-        let bytes: u8 = each.map(|((n, h), t)| u8::from((n != h) & (t != h) & (t != n))).sum();
+        let bytes: u8 = each
+            .map(|((n, h), t)| u8::from((n != h) & (t != h) & (t != n)))
+            .sum();
         if bytes > 0 {
             let line = (at + from) / LINE * LINE;
             match found.last_mut() {
@@ -497,7 +596,13 @@ impl Look {
     pub(crate) fn begin(card: bool, copy: Option<&crate::shadow::Shadow>) -> Option<Look> {
         on().then(|| {
             let copy = copy.map_or((0, 0, 0), |s| (s.id(), s.span().0, s.span().1));
-            Look { card, new: false, kind: OTHER, bytes: [0; 3], copy }
+            Look {
+                card,
+                new: false,
+                kind: OTHER,
+                bytes: [0; 3],
+                copy,
+            }
         })
     }
 
@@ -520,7 +625,9 @@ impl Look {
         let (id, start, len) = self.copy;
         let found = lost(at, now, held, title);
         // (Before this landing is kept: it would be the last one there.)
-        let explained = found.first().map(|&(first, ..)| (first, explain(at, now, held, title, id)));
+        let explained = found
+            .first()
+            .map(|&(first, ..)| (first, explain(at, now, held, title, id)));
         landed(id, at, now, held, title);
         let Some((first, (bytes, region))) = explained else {
             return;
@@ -541,7 +648,16 @@ impl Look {
         ring.heat(self.kind, first, bytes, ms, (region, start, len));
         (0..3).for_each(|class| self.bytes[class] += bytes[class]);
         for (at, len, bytes) in found {
-            ring.push(Event { at, len, last: (at, len, bytes), flight, kind: self.kind, ms, since_told, times: 1 });
+            ring.push(Event {
+                at,
+                len,
+                last: (at, len, bytes),
+                flight,
+                kind: self.kind,
+                ms,
+                since_told,
+                times: 1,
+            });
         }
     }
 
@@ -553,7 +669,14 @@ impl Look {
     /// # Safety
     /// `now` and `held` as [`crate::safecopy::merge`]'s, `title` as
     /// [`crate::safecopy::copy`]'s source.
-    pub(crate) unsafe fn page(&mut self, at: usize, title: *const u8, now: *const u8, held: *const u8, n: usize) -> bool {
+    pub(crate) unsafe fn page(
+        &mut self,
+        at: usize,
+        title: *const u8,
+        now: *const u8,
+        held: *const u8,
+        n: usize,
+    ) -> bool {
         // SAFETY: the caller's. `now` is copied, as the card may be writing
         // it (then the merge may see other bytes than these).
         unsafe {
@@ -564,7 +687,12 @@ impl Look {
             std::ptr::copy_nonoverlapping(now, card.as_mut_ptr(), n);
             let mapped = crate::safecopy::copy(there.as_mut_ptr(), title, n);
             if mapped {
-                self.compare(at, &card[..n], std::slice::from_raw_parts(held, n), &there[..n]);
+                self.compare(
+                    at,
+                    &card[..n],
+                    std::slice::from_raw_parts(held, n),
+                    &there[..n],
+                );
             }
             mapped
         }
@@ -576,7 +704,9 @@ impl Drop for Look {
         LOOKED.fetch_add(u64::from(self.new), Relaxed);
         if self.bytes != [0; 3] {
             LOST[self.kind][0].fetch_add(1, Relaxed);
-            (0..3).for_each(|class| _ = LOST[self.kind][1 + class].fetch_add(self.bytes[class], Relaxed));
+            (0..3).for_each(|class| {
+                _ = LOST[self.kind][1 + class].fetch_add(self.bytes[class], Relaxed)
+            });
         }
     }
 }
@@ -597,7 +727,11 @@ pub(crate) fn log(frames: f64) {
             return UNCHECKED.into();
         }
         let (a, b) = (pieces as f64 / frames, bytes as f64 / frames);
-        format!("{} {pieces} pieces {bytes} bytes ({a:.2} and {b:.1} a frame; {})", KINDS[kind], by_class(classes))
+        format!(
+            "{} {pieces} pieces {bytes} bytes ({a:.2} and {b:.1} a frame; {})",
+            KINDS[kind],
+            by_class(classes)
+        )
     });
     tracing::info!(
         "title writes lost to landings since the last line (EPHEMERAL_CLOBBER=1; only writes the copy had not taken yet; {looked:.0} pieces \
@@ -636,9 +770,15 @@ mod tests {
         for i in [51, 52, 299] {
             (now[i], title[i]) = (5, 6);
         }
-        assert_eq!(lost(at, &now, &held, &title), [(0x3320_1800, 128, 2), (0x3320_1900, 64, 1)]);
+        assert_eq!(
+            lost(at, &now, &held, &title),
+            [(0x3320_1800, 128, 2), (0x3320_1900, 64, 1)]
+        );
         // All of a line: 64 still fit the count.
-        assert_eq!(lost(0x1000, &[5; 64], &[1; 64], &[6; 64]), [(0x1000, 64, 64)]);
+        assert_eq!(
+            lost(0x1000, &[5; 64], &[1; 64], &[6; 64]),
+            [(0x1000, 64, 64)]
+        );
     }
 
     /// A page is read as the merge reads it: none of it counts where title
@@ -647,20 +787,56 @@ mod tests {
     fn a_page_is_looked_at_where_title_memory_is_there() {
         assert!(crate::safecopy::on());
         let (now, held, title) = ([7u8; 100], [1u8; 100], [3u8; 100]);
-        let mut look = Look { card: true, new: false, kind: OTHER, bytes: [0; 3], copy: (0, 0, 0) };
+        let mut look = Look {
+            card: true,
+            new: false,
+            kind: OTHER,
+            bytes: [0; 3],
+            copy: (0, 0, 0),
+        };
         // SAFETY: arrays of 100 bytes; nothing is ever at address 16.
         unsafe {
-            assert!(look.page(0x7001_0000, title.as_ptr(), held.as_ptr(), held.as_ptr(), 100));
-            assert!(!look.page(0x7001_0000, std::ptr::without_provenance(16), now.as_ptr(), held.as_ptr(), 100));
+            assert!(look.page(
+                0x7001_0000,
+                title.as_ptr(),
+                held.as_ptr(),
+                held.as_ptr(),
+                100
+            ));
+            assert!(!look.page(
+                0x7001_0000,
+                std::ptr::without_provenance(16),
+                now.as_ptr(),
+                held.as_ptr(),
+                100
+            ));
             assert_eq!((look.bytes, look.new), ([0; 3], false));
-            assert!(look.page(0x7001_0000, title.as_ptr(), now.as_ptr(), held.as_ptr(), 100));
+            assert!(look.page(
+                0x7001_0000,
+                title.as_ptr(),
+                now.as_ptr(),
+                held.as_ptr(),
+                100
+            ));
         }
         // (Their class is not looked at: other tests may hold the tables.)
-        assert_eq!((look.bytes.iter().sum(), look.new, look.kind), (100u64, true, PLAIN));
+        assert_eq!(
+            (look.bytes.iter().sum(), look.new, look.kind),
+            (100u64, true, PLAIN)
+        );
     }
 
     fn event(at: usize) -> Event {
-        Event { at, len: 64, last: (at, 64, 4), flight: 9, kind: SUSPECT, ms: 100, since_told: Some(3), times: 1 }
+        Event {
+            at,
+            len: 64,
+            last: (at, 64, 4),
+            flight: 9,
+            kind: SUSPECT,
+            ms: 100,
+            since_told: Some(3),
+            times: 1,
+        }
     }
 
     /// What landings put in a byte is kept by copy, until it is forgotten.
@@ -674,28 +850,54 @@ mod tests {
         assert_eq!(classes(&line, 3), [OVERLAP, OVERLAP, ALONE, ALONE, ALONE]);
         assert_eq!(classes(&line, 4), [ALONE, ALONE, OVERLAP, OVERLAP, ALONE]);
         // This copy's own, or whose is not known.
-        assert_eq!((line.class(0, 3, 2), line.class(0, 3, 0), line.class(0, 5, 2)), (UNKNOWN, UNKNOWN, ALONE));
+        assert_eq!(
+            (
+                line.class(0, 3, 2),
+                line.class(0, 3, 0),
+                line.class(0, 5, 2)
+            ),
+            (UNKNOWN, UNKNOWN, ALONE)
+        );
         line.put(0, 0b1, 0, &[3]);
         assert_eq!(classes(&line, 3)[..2], [UNKNOWN, OVERLAP]);
         // A fourth has no room, until one of the three has nothing left there.
         line.put(4, 0b1_0000, 4, &[3]);
         line.put(5, 0b10_0000, 5, &[3]);
-        assert_eq!((line.more, line.class(5, 3, 1), line.class(5, 4, 1)), (0b10_0001, UNKNOWN, ALONE));
+        assert_eq!(
+            (line.more, line.class(5, 3, 1), line.class(5, 4, 1)),
+            (0b10_0001, UNKNOWN, ALONE)
+        );
         line.put(5, 0b1100, 2, &[3; 2]);
-        assert_eq!(classes(&line, 3), [UNKNOWN, OVERLAP, OVERLAP, OVERLAP, OVERLAP]);
+        assert_eq!(
+            classes(&line, 3),
+            [UNKNOWN, OVERLAP, OVERLAP, OVERLAP, OVERLAP]
+        );
 
         // The oldest are forgotten: not known there, until one lands again.
         let mut shard = Landings::default();
         (0..=2 * LINES).for_each(|i| shard.keep(i * LINE, line));
         assert_eq!((shard.young.len(), shard.old.len()), (1, LINES));
         let mut first = shard.line(0);
-        assert_eq!((classes(&first, 3), shard.line(LINES * LINE).gone, shard.line((2 * LINES + 1) * LINE).gone), ([UNKNOWN; 5], 0, 0));
+        assert_eq!(
+            (
+                classes(&first, 3),
+                shard.line(LINES * LINE).gone,
+                shard.line((2 * LINES + 1) * LINE).gone
+            ),
+            ([UNKNOWN; 5], 0, 0)
+        );
         first.put(2, 1, 0, &[3]);
         assert_eq!(classes(&first, 3)[..2], [OVERLAP, UNKNOWN]);
         // One kept again meanwhile is not forgotten.
         shard.keep(LINES * LINE, line);
         (0..LINES).for_each(|i| shard.keep((3 * LINES + i) * LINE, line));
-        assert_eq!((shard.line(LINES * LINE).gone, shard.line((LINES + 1) * LINE).gone), (0, u64::MAX));
+        assert_eq!(
+            (
+                shard.line(LINES * LINE).gone,
+                shard.line((LINES + 1) * LINE).gone
+            ),
+            (0, u64::MAX)
+        );
     }
 
     /// Two copies of the same bytes: what the other one landed is overlap,
@@ -714,7 +916,14 @@ mod tests {
         // Copy 1 lands over both, having taken neither; in one part or two.
         let (now, held) = ([9u8; 64], [0u8; 64]);
         let class = |from: usize, to: usize| {
-            let [alone, overlap, unknown] = explain(at + from, &now[from..to], &held[from..to], &title[from..to], 1).0;
+            let [alone, overlap, unknown] = explain(
+                at + from,
+                &now[from..to],
+                &held[from..to],
+                &title[from..to],
+                1,
+            )
+            .0;
             // (Other tests hold the tables now and then: not known then.)
             [alone + unknown, overlap]
         };
@@ -732,22 +941,47 @@ mod tests {
         let mut ring = Ring::new();
         assert_eq!(ring.top(0), "");
         for page in 0..TOP + 2 {
-            ring.heat(PLAIN, 0x5000_0000 + page * PAGE, [0, 0, 1 + page as u64], 1000, ("window", 0x5000_0000, 0x40_0000));
+            ring.heat(
+                PLAIN,
+                0x5000_0000 + page * PAGE,
+                [0, 0, 1 + page as u64],
+                1000,
+                ("window", 0x5000_0000, 0x40_0000),
+            );
         }
-        ring.heat(PLAIN, 0x3320_1800, [100, 0, 0], 1500, ("buffer", 0x2d73_0000, 0xae0_0000));
-        ring.heat(PLAIN, 0x3320_1840, [0, 3, 0], 61_500, ("buffer", 0x2d73_0000, 0xae0_0000));
+        ring.heat(
+            PLAIN,
+            0x3320_1800,
+            [100, 0, 0],
+            1500,
+            ("buffer", 0x2d73_0000, 0xae0_0000),
+        );
+        ring.heat(
+            PLAIN,
+            0x3320_1840,
+            [0, 3, 0],
+            61_500,
+            ("buffer", 0x2d73_0000, 0xae0_0000),
+        );
         let top = ring.top(62_000);
         let lines: Vec<&str> = top.lines().collect();
         assert_eq!(lines.len(), 1 + TOP);
-        assert!(lines[0].ends_with("the hottest of 15 pages, plain landing (0 losses of any kind in pages not kept):"));
+        assert!(lines[0].ends_with(
+            "the hottest of 15 pages, plain landing (0 losses of any kind in pages not kept):"
+        ));
         assert_eq!(
             lines[1],
             "    0x33201000 (low graphics heap): 103 bytes (title alone 100, overlap 3, unknown 0) in 2 times, 1.5 s to 61.5 s (now 62.0 s), \
              last from 0x33201840, plain landing, buffer 0x2d730000+0xae00000"
         );
-        assert!(lines[2].starts_with("    0x5000d000: 14 bytes (title alone 0, overlap 0, unknown 14)"));
+        assert!(
+            lines[2].starts_with("    0x5000d000: 14 bytes (title alone 0, overlap 0, unknown 14)")
+        );
         let near = ring.near(&[0x3321_1fff], 62_000, true);
-        assert!(near.contains("title writes lost to landings, page 0x33201000 (low") && near.contains(", 0x10000 from 0x33211fff\n"));
+        assert!(
+            near.contains("title writes lost to landings, page 0x33201000 (low")
+                && near.contains(", 0x10000 from 0x33211fff\n")
+        );
         assert!(near.ends_with(&top) && !ring.near(&[0x3321_2000], 0, true).contains(", page "));
         // No room for another page: counted.
         for page in 0..HOT {
@@ -765,12 +999,21 @@ mod tests {
         for i in 0..KEPT {
             ring.push(event(0x1000_0000 + i * 0x10_0000));
         }
-        assert!(ring.near(&[], 350, true).contains(" 64 seen, 64 places kept, 0 dropped for newer ones: all since the start are here;"));
+        assert!(ring.near(&[], 350, true).contains(
+            " 64 seen, 64 places kept, 0 dropped for newer ones: all since the start are here;"
+        ));
         ring.push(event(0x1000_0000 + KEPT * 0x10_0000));
         // The first one made room; the second, seen again, is the last now.
         assert_eq!((ring.places.len(), ring.places[0].at), (KEPT, 0x1010_0000));
         ring.push(event(0x1010_0000));
-        assert_eq!((ring.places.len(), ring.places[0].at, ring.places[KEPT - 1].times), (KEPT, 0x1020_0000, 2));
+        assert_eq!(
+            (
+                ring.places.len(),
+                ring.places[0].at,
+                ring.places[KEPT - 1].times
+            ),
+            (KEPT, 0x1020_0000, 2)
+        );
         let text = ring.near(&[8, 0x1010_0040 + 15, usize::MAX], 350, false);
         assert_eq!(
             text,
@@ -780,7 +1023,10 @@ mod tests {
              fetch was suspect, in a landing of flights up to 9 (0: not the relay's), 3 ms after some fence was last told), 0x10 from \
              0x1010004f\n"
         );
-        assert!(ring.near(&[0x1010_0020], 350, true).contains(" 0x0 from 0x10100020"));
+        assert!(
+            ring.near(&[0x1010_0020], 350, true)
+                .contains(" 0x0 from 0x10100020")
+        );
         for none in [&[0x1010_0000 - NEAR - 1][..], &[]] {
             assert!(ring.near(none, 350, true).ends_with(" never seen\n  title writes lost to landings: none of the places kept is near a register\n"));
         }
@@ -791,14 +1037,30 @@ mod tests {
     fn what_touches_a_place_kept_joins_it() {
         let mut ring = Ring::new();
         for page in 0..2 * NEAR / 4096 {
-            ring.push(Event { len: 4096, ..event(0x1000_0000 + page * 4096) });
+            ring.push(Event {
+                len: 4096,
+                ..event(0x1000_0000 + page * 4096)
+            });
         }
         // (Part of the second one again: nothing is lost of it.)
         ring.push(event(0x1001_0040));
-        let places: Vec<_> = ring.places.iter().map(|e| (e.at, e.len, e.last.0, e.times)).collect();
-        assert_eq!(places, [(0x1000_0000, NEAR, 0x1000_f000, 16), (0x1001_0000, NEAR, 0x1001_0040, 17)]);
+        let places: Vec<_> = ring
+            .places
+            .iter()
+            .map(|e| (e.at, e.len, e.last.0, e.times))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (0x1000_0000, NEAR, 0x1000_f000, 16),
+                (0x1001_0000, NEAR, 0x1001_0040, 17)
+            ]
+        );
         // Another kind's, and one line apart.
-        ring.push(Event { kind: PLAIN, ..event(0x1000_0000) });
+        ring.push(Event {
+            kind: PLAIN,
+            ..event(0x1000_0000)
+        });
         ring.push(event(0x1002_0040));
         assert_eq!((ring.places.len(), ring.events, ring.dropped), (4, 35, 0));
     }
@@ -809,19 +1071,41 @@ mod tests {
     fn look_costs() {
         assert!(crate::safecopy::on());
         const PAGES: usize = 24 << 8;
-        let (mut now, held, title) = (vec![1u8; PAGES << 12], vec![1u8; PAGES << 12], vec![1u8; PAGES << 12]);
+        let (mut now, held, title) = (
+            vec![1u8; PAGES << 12],
+            vec![1u8; PAGES << 12],
+            vec![1u8; PAGES << 12],
+        );
         for what in ["equal", "new", "new and lost"] {
-            let title = if what == "new and lost" { vec![3u8; PAGES << 12] } else { title.clone() };
+            let title = if what == "new and lost" {
+                vec![3u8; PAGES << 12]
+            } else {
+                title.clone()
+            };
             if what != "equal" {
                 now.iter_mut().step_by(256).for_each(|b| *b = 2);
             }
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let started = std::time::Instant::now();
-                let mut look = Look { card: true, new: false, kind: OTHER, bytes: [0; 3], copy: (1, 0, 0) };
+                let mut look = Look {
+                    card: true,
+                    new: false,
+                    kind: OTHER,
+                    bytes: [0; 3],
+                    copy: (1, 0, 0),
+                };
                 for p in (0..PAGES).map(|p| p << 12) {
                     // SAFETY: a page of each.
-                    unsafe { look.page(title.as_ptr().addr() + p, title.as_ptr().add(p), now.as_ptr().add(p), held.as_ptr().add(p), 4096) };
+                    unsafe {
+                        look.page(
+                            title.as_ptr().addr() + p,
+                            title.as_ptr().add(p),
+                            now.as_ptr().add(p),
+                            held.as_ptr().add(p),
+                            4096,
+                        )
+                    };
                 }
                 best = best.min(started.elapsed().as_secs_f64());
             }

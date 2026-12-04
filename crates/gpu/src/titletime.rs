@@ -38,10 +38,15 @@ pub(crate) fn on() -> bool {
 /// title's contended locks (an extra try per lock taken).
 fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("EPHEMERAL_TITLE_TIME").as_deref().map(str::trim) {
-        Ok("1") => 1,
-        Ok("2") => 2,
-        _ => 0,
+    *LEVEL.get_or_init(|| {
+        match std::env::var("EPHEMERAL_TITLE_TIME")
+            .as_deref()
+            .map(str::trim)
+        {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        }
     })
 }
 
@@ -145,12 +150,16 @@ fn thread_id() -> u32 {
 
 /// Whether this thread is one of ours (they are named `victory-*`).
 fn ours() -> bool {
-    std::thread::current().name().is_some_and(|n| n.starts_with("ephemeral-"))
+    std::thread::current()
+        .name()
+        .is_some_and(|n| n.starts_with("ephemeral-"))
 }
 
 fn note(kind: Kind, ns: u64) {
     let _ = LOCAL.try_with(|l| {
-        let Ok(mut l) = l.try_borrow_mut() else { return };
+        let Ok(mut l) = l.try_borrow_mut() else {
+            return;
+        };
         l.notes.ns[kind as usize] += ns;
         l.notes.n[kind as usize] += 1;
         give(&mut l);
@@ -159,7 +168,9 @@ fn note(kind: Kind, ns: u64) {
 
 fn give(l: &mut Local) {
     let now = Instant::now();
-    if l.given.is_some_and(|at| now.duration_since(at) < GIVE_EVERY) {
+    if l.given
+        .is_some_and(|at| now.duration_since(at) < GIVE_EVERY)
+    {
         return;
     }
     l.given = Some(now);
@@ -198,7 +209,9 @@ pub(crate) fn begin(kind: Kind) -> Timed {
     }
     let nested = LOCAL
         .try_with(|l| {
-            let Ok(mut l) = l.try_borrow_mut() else { return true };
+            let Ok(mut l) = l.try_borrow_mut() else {
+                return true;
+            };
             let nested = l.depth > 0;
             if !(nested && kind == Kind::Settle) {
                 l.depth += 1;
@@ -232,7 +245,11 @@ pub(crate) fn polled(fence: usize, value: u64) {
     if !on() {
         return;
     }
-    let spun = LOCAL.try_with(|l| l.try_borrow_mut().ok().and_then(|mut l| poll_step(&mut l, fence, value)));
+    let spun = LOCAL.try_with(|l| {
+        l.try_borrow_mut()
+            .ok()
+            .and_then(|mut l| poll_step(&mut l, fence, value))
+    });
     if let Ok(Some(ns)) = spun {
         note(Kind::Poll, ns);
     }
@@ -250,7 +267,9 @@ fn poll_step(l: &mut Local, fence: usize, value: u64) -> Option<u64> {
     l.poll = (fence, value, None);
     // It moved (or another fence is asked): the spin, if there was one, is
     // over.
-    since.filter(|_| was == fence).map(|s| s.elapsed().as_nanos() as u64)
+    since
+        .filter(|_| was == fence)
+        .map(|s| s.elapsed().as_nanos() as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -416,25 +435,51 @@ pub(crate) fn line(_frames: f64) {
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let title: Vec<&(u32, bool, Notes)> = threads.iter().filter(|t| !t.1).collect();
     // The thread that submits most; those with list calls; the rest.
-    let submitter = title.iter().max_by_key(|t| t.2.n[Kind::Submit as usize]).filter(|t| t.2.n[Kind::Submit as usize] > 0).map(|t| t.0);
+    let submitter = title
+        .iter()
+        .max_by_key(|t| t.2.n[Kind::Submit as usize])
+        .filter(|t| t.2.n[Kind::Submit as usize] > 0)
+        .map(|t| t.0);
     let (mut recorders, mut others): (Vec<&(u32, bool, Notes)>, Vec<&(u32, bool, Notes)>) = title
         .iter()
         .filter(|t| Some(t.0) != submitter)
         .partition(|t| t.2.n[Kind::List as usize] > 0);
     // What a thread did not spend in anything noted: the title's own work
     // (or not running).
-    let rest = |n: &Notes| wall.saturating_sub(n.ns.iter().sum::<u64>() - n.ns[Kind::ListLock as usize]);
+    let rest =
+        |n: &Notes| wall.saturating_sub(n.ns.iter().sum::<u64>() - n.ns[Kind::ListLock as usize]);
     let kinds = |n: &Notes, which: &[Kind]| -> String {
         which
             .iter()
             .filter(|&&k| n.ns[k as usize] > 0)
-            .map(|&k| format!("{} {:.2} ({:.0})", NAMES[k as usize], ms(n.ns[k as usize]), n.n[k as usize] as f64 / frames))
+            .map(|&k| {
+                format!(
+                    "{} {:.2} ({:.0})",
+                    NAMES[k as usize],
+                    ms(n.ns[k as usize]),
+                    n.n[k as usize] as f64 / frames
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
-    const WAITS: [Kind; 5] = [Kind::WaitFence, Kind::WaitOther, Kind::Sleep, Kind::WaitAddress, Kind::Lock];
-    const LAYER: [Kind; 8] =
-        [Kind::Submit, Kind::Present, Kind::List, Kind::ListLock, Kind::Queue, Kind::Fault, Kind::Settle, Kind::Poll];
+    const WAITS: [Kind; 5] = [
+        Kind::WaitFence,
+        Kind::WaitOther,
+        Kind::Sleep,
+        Kind::WaitAddress,
+        Kind::Lock,
+    ];
+    const LAYER: [Kind; 8] = [
+        Kind::Submit,
+        Kind::Present,
+        Kind::List,
+        Kind::ListLock,
+        Kind::Queue,
+        Kind::Fault,
+        Kind::Settle,
+        Kind::Poll,
+    ];
     let sum = |list: &[&(u32, bool, Notes)]| {
         let mut all = Notes::default();
         list.iter().for_each(|t| all.add(&t.2));
@@ -574,24 +619,36 @@ fn waited<T>(kind: Kind, call: impl FnOnce() -> T) -> T {
 }
 
 fn object_kind(handles: &[usize]) -> Kind {
-    if is_fence_event(handles) { Kind::WaitFence } else { Kind::WaitOther }
+    if is_fence_event(handles) {
+        Kind::WaitFence
+    } else {
+        Kind::WaitOther
+    }
 }
 
 unsafe extern "system" fn wait_one(object: Handle, ms: u32) -> u32 {
     // SAFETY: the real function, with the caller's own arguments (so below).
     let f: unsafe extern "system" fn(Handle, u32) -> u32 = unsafe { std::mem::transmute(real(0)) };
     if ms == 0 {
+        // SAFETY: The original system function receives the caller's arguments unchanged.
         return unsafe { f(object, ms) };
     }
+    // SAFETY: The original system function receives the caller's arguments unchanged.
     waited(object_kind(&[object as usize]), || unsafe { f(object, ms) })
 }
 
 unsafe extern "system" fn wait_one_ex(object: Handle, ms: u32, alertable: i32) -> u32 {
-    let f: unsafe extern "system" fn(Handle, u32, i32) -> u32 = unsafe { std::mem::transmute(real(1)) };
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(Handle, u32, i32) -> u32 =
+        unsafe { std::mem::transmute(real(1)) };
     if ms == 0 {
+        // SAFETY: The original system function receives the caller's arguments unchanged.
         return unsafe { f(object, ms, alertable) };
     }
-    waited(object_kind(&[object as usize]), || unsafe { f(object, ms, alertable) })
+    // SAFETY: The original system function receives the caller's arguments unchanged.
+    waited(object_kind(&[object as usize]), || unsafe {
+        f(object, ms, alertable)
+    })
 }
 
 fn handles(count: u32, objects: *const Handle) -> Vec<usize> {
@@ -599,48 +656,97 @@ fn handles(count: u32, objects: *const Handle) -> Vec<usize> {
         return Vec::new();
     }
     // SAFETY: the caller passes `count` handles.
-    unsafe { std::slice::from_raw_parts(objects, count.min(64) as usize) }.iter().map(|&h| h as usize).collect()
+    unsafe { std::slice::from_raw_parts(objects, count.min(64) as usize) }
+        .iter()
+        .map(|&h| h as usize)
+        .collect()
 }
 
 unsafe extern "system" fn wait_many(count: u32, objects: *const Handle, all: i32, ms: u32) -> u32 {
-    let f: unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32 = unsafe { std::mem::transmute(real(2)) };
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(u32, *const Handle, i32, u32) -> u32 =
+        unsafe { std::mem::transmute(real(2)) };
     if ms == 0 {
+        // SAFETY: The original system function receives the caller's arguments unchanged.
         return unsafe { f(count, objects, all, ms) };
     }
-    waited(object_kind(&handles(count, objects)), || unsafe { f(count, objects, all, ms) })
+    // SAFETY: The original system function receives the caller's arguments unchanged.
+    waited(object_kind(&handles(count, objects)), || unsafe {
+        f(count, objects, all, ms)
+    })
 }
 
-unsafe extern "system" fn wait_many_ex(count: u32, objects: *const Handle, all: i32, ms: u32, alertable: i32) -> u32 {
-    let f: unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32 = unsafe { std::mem::transmute(real(3)) };
+unsafe extern "system" fn wait_many_ex(
+    count: u32,
+    objects: *const Handle,
+    all: i32,
+    ms: u32,
+    alertable: i32,
+) -> u32 {
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(u32, *const Handle, i32, u32, i32) -> u32 =
+        unsafe { std::mem::transmute(real(3)) };
     if ms == 0 {
+        // SAFETY: The original system function receives the caller's arguments unchanged.
         return unsafe { f(count, objects, all, ms, alertable) };
     }
-    waited(object_kind(&handles(count, objects)), || unsafe { f(count, objects, all, ms, alertable) })
+    // SAFETY: The original system function receives the caller's arguments unchanged.
+    waited(object_kind(&handles(count, objects)), || unsafe {
+        f(count, objects, all, ms, alertable)
+    })
 }
 
 unsafe extern "system" fn sleep(ms: u32) {
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
     let f: unsafe extern "system" fn(u32) = unsafe { std::mem::transmute(real(4)) };
-    waited(Kind::Sleep, || unsafe { f(ms) })
+    waited(Kind::Sleep, || {
+        // SAFETY: The original sleep function takes just the caller’s timeout.
+        unsafe { f(ms) }
+    })
 }
 
 unsafe extern "system" fn sleep_ex(ms: u32, alertable: i32) -> u32 {
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
     let f: unsafe extern "system" fn(u32, i32) -> u32 = unsafe { std::mem::transmute(real(5)) };
-    waited(Kind::Sleep, || unsafe { f(ms, alertable) })
+    waited(Kind::Sleep, || {
+        // SAFETY: The original alertable sleep receives the caller’s flags and timeout.
+        unsafe { f(ms, alertable) }
+    })
 }
 
-unsafe extern "system" fn wait_on_address(at: Handle, compare: Handle, size: usize, ms: u32) -> i32 {
-    let f: unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32 = unsafe { std::mem::transmute(real(6)) };
-    waited(Kind::WaitAddress, || unsafe { f(at, compare, size, ms) })
+unsafe extern "system" fn wait_on_address(
+    at: Handle,
+    compare: Handle,
+    size: usize,
+    ms: u32,
+) -> i32 {
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(Handle, Handle, usize, u32) -> i32 =
+        unsafe { std::mem::transmute(real(6)) };
+    waited(Kind::WaitAddress, || {
+        // SAFETY: The original function receives the caller’s address and comparison buffer.
+        unsafe { f(at, compare, size, ms) }
+    })
 }
 
 unsafe extern "system" fn sleep_cv_srw(cv: Handle, lock: Handle, ms: u32, flags: u32) -> i32 {
-    let f: unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32 = unsafe { std::mem::transmute(real(7)) };
-    waited(Kind::WaitAddress, || unsafe { f(cv, lock, ms, flags) })
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(Handle, Handle, u32, u32) -> i32 =
+        unsafe { std::mem::transmute(real(7)) };
+    waited(Kind::WaitAddress, || {
+        // SAFETY: The original function receives the caller’s condition variable and SRW lock.
+        unsafe { f(cv, lock, ms, flags) }
+    })
 }
 
 unsafe extern "system" fn sleep_cv_cs(cv: Handle, lock: Handle, ms: u32) -> i32 {
-    let f: unsafe extern "system" fn(Handle, Handle, u32) -> i32 = unsafe { std::mem::transmute(real(8)) };
-    waited(Kind::WaitAddress, || unsafe { f(cv, lock, ms) })
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(Handle, Handle, u32) -> i32 =
+        unsafe { std::mem::transmute(real(8)) };
+    waited(Kind::WaitAddress, || {
+        // SAFETY: The original function receives the caller’s condition variable and critical section.
+        unsafe { f(cv, lock, ms) }
+    })
 }
 
 /// The try-functions of the locks, by the lock functions' index.
@@ -649,16 +755,20 @@ static TRY: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// Takes `lock` with `take` (index `i` of [`REAL`]); timed only when its
 /// try does not get it.
 fn locked(i: usize, lock: Handle) {
+    // SAFETY: The three lock wrappers pass only their own slot, with this ABI.
     let take: unsafe extern "system" fn(Handle) = unsafe { std::mem::transmute(real(i)) };
     let try_at = TRY[i - 9].load(Relaxed);
     if try_at != 0 {
         // SAFETY: `TryEnterCriticalSection` or a `TryAcquireSRWLock*`: one
         // pointer, a truth value in the low byte.
+        // SAFETY: The original system function receives the caller's arguments unchanged.
         let tried: unsafe extern "system" fn(Handle) -> u8 = unsafe { std::mem::transmute(try_at) };
+        // SAFETY: the lock wrapper forwards the caller's pointer for this lock type.
         if unsafe { tried(lock) } != 0 {
             return;
         }
     }
+    // SAFETY: The original system function receives the caller's arguments unchanged.
     waited(Kind::Lock, || unsafe { take(lock) })
 }
 
@@ -674,9 +784,19 @@ unsafe extern "system" fn srw_shared(lock: Handle) {
     locked(11, lock)
 }
 
-unsafe extern "system" fn signal_and_wait(signal: Handle, object: Handle, ms: u32, alertable: i32) -> u32 {
-    let f: unsafe extern "system" fn(Handle, Handle, u32, i32) -> u32 = unsafe { std::mem::transmute(real(12)) };
-    waited(object_kind(&[object as usize]), || unsafe { f(signal, object, ms, alertable) })
+unsafe extern "system" fn signal_and_wait(
+    signal: Handle,
+    object: Handle,
+    ms: u32,
+    alertable: i32,
+) -> u32 {
+    // SAFETY: This slot in REAL holds the original system function with this ABI.
+    let f: unsafe extern "system" fn(Handle, Handle, u32, i32) -> u32 =
+        unsafe { std::mem::transmute(real(12)) };
+    waited(object_kind(&[object as usize]), || {
+        // SAFETY: forwards the caller's handles and timeout to the original system function.
+        unsafe { f(signal, object, ms, alertable) }
+    })
 }
 
 fn wrapper(i: usize) -> usize {
@@ -739,7 +859,12 @@ pub fn import(name: &str, address: usize) -> usize {
         return address;
     }
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(level = level(), "the title's waits are timed (EPHEMERAL_TITLE_TIME)"));
+    SAID.call_once(|| {
+        tracing::info!(
+            level = level(),
+            "the title's waits are timed (EPHEMERAL_TITLE_TIME)"
+        )
+    });
     wrapper(i)
 }
 
@@ -751,14 +876,23 @@ mod tests {
     /// poll of another fence ends nothing.
     #[test]
     fn a_spin_on_a_fence_is_from_the_first_unmoved_poll_to_the_move() {
-        let mut l = Local { notes: Notes::default(), given: None, depth: 0, poll: (0, 0, None) };
+        let mut l = Local {
+            notes: Notes::default(),
+            given: None,
+            depth: 0,
+            poll: (0, 0, None),
+        };
         assert_eq!(poll_step(&mut l, 1, 5), None, "a first poll");
         assert_eq!(poll_step(&mut l, 1, 5), None, "the spin begins");
         assert_eq!(poll_step(&mut l, 1, 5), None);
         assert!(poll_step(&mut l, 1, 6).is_some(), "it moved: one spin");
         assert_eq!(poll_step(&mut l, 2, 6), None, "another fence");
         assert_eq!(poll_step(&mut l, 1, 6), None, "back, no spin standing");
-        assert_eq!(poll_step(&mut l, 1, 7), None, "moved with no spin before it");
+        assert_eq!(
+            poll_step(&mut l, 1, 7),
+            None,
+            "moved with no spin before it"
+        );
     }
 
     #[test]

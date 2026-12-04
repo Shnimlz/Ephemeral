@@ -148,6 +148,42 @@ EPHEMERAL_SESSION="$PWD/local/startup-ab.5w22XB/own" \
 
 La precarga experimental de `levels.rpf` leyó 888 MB de rangos ordenados en 19 s. La corrida posterior fue interrumpida antes del marcador 3D, por lo que queda pendiente medir su efecto en el tiempo total.
 
+## Créditos en la corrida de diez minutos
+
+La corrida del 3 de diciembre `local/runs/20261203-210401-KojI5V` alcanzó el marcador 3D en el cuadro 3077 a los 121 s. El vigilante registró 600,79 s con `reason=elapsed` y `rc=124`. Los picos fueron 88,5 °C en CPU y 51 °C en GPU. La sesión usó la configuración Wine/VKD3D-Proton de la RX 5500M y el registro identifica VKD3D-Proton `020fc9441762f67+`.
+
+- La captura del usuario muestra 9,4 FPS y corresponde al plano guardado cerca del cuadro 6077, con la misma tarjeta de créditos. En los cuadros 6069, 6077 y 6085 aparecen cabello y fragmentos del personaje sobre el fondo. La cara y el cuerpo carecen de cobertura visible en ese plano. El cuadro 6421 ya muestra la panorámica nocturna con nubes, iluminación urbana y otra tarjeta de créditos. El 6469 muestra una transición posterior.
+- Desde el marcador 3D, la mediana de las 88 muestras periódicas fue de 6,35 FPS. Las 23 muestras de los últimos dos minutos tuvieron una mediana de 7,7 FPS y cero omisiones registradas por PSO y por indirectos. Cerca del cuadro 6077 hubo muestras de 1.286 y 1.050 dibujos por fotograma con cero omisiones en esos contadores.
+- DirectStorage publicó 137.144 resultados con código cero. El registro también contiene avisos de texturas resubidas después de detectar cambios. Los datos de esta corrida dejan abierta la atribución de las superficies del personaje al contenido de un mip, a la salida mesh indirecta o a la cobertura de profundidad y G-buffer. Se guardaron operaciones de los primeros cuadros 3D y capturas presentadas de los créditos. Para localizar el defecto hace falta el mismo plano con argumentos indirectos, profundidad y G-buffer del cuerpo y del cabello.
+
+### Capturar el plano mientras se reproduce
+
+Inicia la sesión con captura manual. `PLAY_TRACE=0` evita los volcados automáticos de los primeros cuadros 3D.
+
+```bash
+PLAY_CAPTURE_ON=1 PLAY_TRACE=0 ./local/run3d.sh
+```
+
+Cuando aparezcan los personajes incompletos, ejecuta desde otra terminal en la raíz del repositorio:
+
+```bash
+touch local/amd-ge-live/capture-frame.request
+```
+
+Con `EPHEMERAL_SESSION` personalizada, crea el archivo en esa carpeta. Ephemeral consume el disparador y selecciona el cuadro dos cuadros después de detectarlo. En `local/runs/<corrida>/frames/` quedan la imagen presentada, `frame-<n>-ops.txt`, los targets de fin de cuadro y los mips BC que el capturador recoge del pase de personaje. `runtime.log` registra el cuadro seleccionado y los histogramas de profundidad y stencil. Este modo deja registrada la operación indirecta. La lectura de los valores del búfer de argumentos en el momento del despacho requiere instrumentación adicional.
+
+### Resultado de las capturas manuales
+
+La corrida `local/runs/20261203-212113-1jltoW` guardó los cuadros 7429, 7618 y 8693, con 250, 188 y 278 volcados y archivos de operaciones, respectivamente. Los tres planos muestran la silueta parcial. La corrida duró 601 s hasta el límite, con picos de 86,125 °C de CPU y 48 °C de GPU. Usó la sesión local de RX 5500M con Wine y VKD3D-Proton `020fc9441762f67+`. Cerca de los disparos se muestrearon 3,6 FPS y 4.151 dibujos por fotograma, 7,7 FPS y 936 dibujos, y 4,7 FPS y 1.442 dibujos, respectivamente.
+
+| Cuadro | Stencil principal con valor 69 a 1.280 × 720 | Profundidad y G-buffer con RGB distinto de cero a 640 × 360 | Operaciones `DROPPED being made` |
+| --- | ---: | --- | ---: |
+| 7429 | 6.745 | Coinciden los 1.684 píxeles de ambas máscaras | 100 |
+| 7618 | 7.087 | Coinciden 1.766 píxeles. Hay una franja de 12 filas solo en profundidad y 7 píxeles solo en G-buffer. | 0 |
+| 8693 | 6.444 | Coinciden los 1.613 píxeles de ambas máscaras | 0 |
+
+En el cuadro 8693, la operación 570 vuelve a enlazar `54bcc8478432ba15` con la profundidad `0xa4fb321030` y el UAV `0xa53b4e75e0`. Los dos PNG muestran únicamente la silueta parcial en la misma posición. El mip 0 de la BC7 enlazada en `s0+224` y volcada desde `0xa52f246110` conserva exactamente los bytes de la muestra anterior en los tres cuadros. La pérdida de cobertura se ve ya en los buffers intermedios de fin de cuadro. Falta observarlos por pase y leer los argumentos indirectos de esos despachos para distinguir entre poca geometría emitida, descarte en rasterización y una modificación posterior de los buffers.
+
 ## Reproducir en la máquina de prueba
 
 Desde la raíz, con la sesión existente en `local/amd-ge-live` y el vigilante local disponible:

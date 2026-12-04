@@ -33,7 +33,9 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
         return Err(unsupported("a mesh vertex output without a register"));
     }
     if super::lower::mesh_vertex_dwords(&outputs) != vertex_dwords {
-        return Err(unsupported("a mesh vertex signature unlike its compute translation's"));
+        return Err(unsupported(
+            "a mesh vertex signature unlike its compute translation's",
+        ));
     }
     for e in &mut outputs {
         // Interpolation as a vertex shader's outputs are declared (`rect.rs`).
@@ -72,7 +74,14 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
     let k4 = s.m.i32(4);
     let at = s.m.bin(b, Bin::Mul, index, k4);
     let (one, align) = (s.m.i8(1), s.m.i32(4));
-    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[indices, at, iu, one, align]);
+    let r = s.op(
+        b,
+        "rawBufferLoad.f32",
+        Attr::ReadOnly,
+        res,
+        139,
+        &[indices, at, iu, one, align],
+    );
     let r = s.m.extract(b, r, 0);
     let vertex = s.m.cast(b, Cast::Bitcast, r, i32t);
     let stride = s.m.i32(vertex_dwords * 4);
@@ -85,7 +94,14 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
             let offset = s.m.i32(dword * 4);
             let at = s.m.bin(b, Bin::Add, base, offset);
             let (one, align) = (s.m.i8(1), s.m.i32(4));
-            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[vertices, at, iu, one, align]);
+            let r = s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[vertices, at, iu, one, align],
+            );
             let f = s.m.extract(b, r, 0);
             let (name, v) = if e.comp == 9 {
                 ("storeOutput.f32", f)
@@ -138,7 +154,10 @@ mod tests {
         assert_eq!((ins.len(), ins[0].kind), (1, 1));
         assert_eq!(outs.len(), 3);
         for (a, b) in outs.iter().zip(&outputs) {
-            assert_eq!((&a.name, a.index, a.row, a.cols, a.comp), (&b.name, b.index, b.row, b.cols, b.comp));
+            assert_eq!(
+                (&a.name, a.index, a.row, a.cols, a.comp),
+                (&b.name, b.index, b.row, b.cols, b.comp)
+            );
         }
         assert!(build(outputs, 8).is_err());
         #[cfg(windows)]

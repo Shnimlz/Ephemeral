@@ -49,7 +49,11 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
                 windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
                 t
             };
-            write!(w, "{:02}/{:02}/{:04} {:02}:{:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond)
+            write!(
+                w,
+                "{:02}/{:02}/{:04} {:02}:{:02}:{:02}",
+                t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute, t.wSecond
+            )
         }
         #[cfg(not(windows))]
         {

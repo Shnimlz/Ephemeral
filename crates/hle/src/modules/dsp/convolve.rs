@@ -32,7 +32,9 @@ fn fft() -> &'static Fft {
     static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
     FFT.get_or_init(|| {
         let bits = N.trailing_zeros();
-        let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
+        let rev = (0..N)
+            .map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16)
+            .collect();
         let (cos, sin) = (0..N.trailing_zeros())
             .flat_map(|stage| (0..1usize << stage).map(move |k| (k, 1usize << stage)))
             .map(|(k, half)| {
@@ -57,8 +59,14 @@ impl Fft {
         let sign = if inverse { -1.0 } else { 1.0 };
         let mut half = 1;
         while half < N {
-            let (cos, sin) = (&self.cos[half - 1..2 * half - 1], &self.sin[half - 1..2 * half - 1]);
-            for (re, im) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let (cos, sin) = (
+                &self.cos[half - 1..2 * half - 1],
+                &self.sin[half - 1..2 * half - 1],
+            );
+            for (re, im) in re
+                .chunks_exact_mut(2 * half)
+                .zip(im.chunks_exact_mut(2 * half))
+            {
                 let ((ra, rb), (ia, ib)) = (re.split_at_mut(half), im.split_at_mut(half));
                 let a = ra.iter_mut().zip(ia);
                 let b = rb.iter_mut().zip(ib);
@@ -130,7 +138,11 @@ impl Convolver {
     /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
-        self.quiet = if silent { self.quiet.saturating_add(1) } else { 0 };
+        self.quiet = if silent {
+            self.quiet.saturating_add(1)
+        } else {
+            0
+        };
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
         if silent {
@@ -209,16 +221,27 @@ mod tests {
 
     #[test]
     fn matches_a_direct_convolution_across_blocks() {
-        let ir: Vec<f32> = (0..2500).map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp()).collect();
+        let ir: Vec<f32> = (0..2500)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 900.0).exp())
+            .collect();
         let mut c = Convolver::new(&layout(&ir)).unwrap();
-        let input: Vec<f32> = (0..B * 5).map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0).collect();
+        let input: Vec<f32> = (0..B * 5)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0)
+            .collect();
         let mut got = vec![0f32; B * 5];
         for (i, o) in input.chunks(B).zip(got.chunks_mut(B)) {
             c.process(i, o, 1.0);
         }
         for n in 0..B * 5 {
-            let want: f32 = (0..=n).filter(|&m| n - m < ir.len()).map(|m| input[m] * ir[n - m]).sum();
-            assert!((got[n] - want).abs() < 2e-3, "sample {n}: {} vs {want}", got[n]);
+            let want: f32 = (0..=n)
+                .filter(|&m| n - m < ir.len())
+                .map(|m| input[m] * ir[n - m])
+                .sum();
+            assert!(
+                (got[n] - want).abs() < 2e-3,
+                "sample {n}: {} vs {want}",
+                got[n]
+            );
         }
     }
 
@@ -226,13 +249,23 @@ mod tests {
     #[ignore = "benchmark"]
     fn convolve_throughput() {
         for parts in [1usize, 20, 94, 400] {
-            let ir: Vec<f32> = (0..parts * B).map(|i| ((i % 13) as f32 - 6.0) / 100.0).collect();
+            let ir: Vec<f32> = (0..parts * B)
+                .map(|i| ((i % 13) as f32 - 6.0) / 100.0)
+                .collect();
             let mut c = Convolver::new(&layout(&ir)).unwrap();
-            let input: Vec<f32> = (0..B).map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0).collect();
+            let input: Vec<f32> = (0..B)
+                .map(|i| ((i * 13 % 29) as f32 - 14.0) / 20.0)
+                .collect();
             let mut out = vec![0f32; B];
             let t = std::time::Instant::now();
-            for _ in 0..500 { c.process(std::hint::black_box(&input), &mut out, 1.0); std::hint::black_box(&out); }
-            println!("parts {parts}: {:.1} us a block", t.elapsed().as_secs_f64() * 1e6 / 500.0);
+            for _ in 0..500 {
+                c.process(std::hint::black_box(&input), &mut out, 1.0);
+                std::hint::black_box(&out);
+            }
+            println!(
+                "parts {parts}: {:.1} us a block",
+                t.elapsed().as_secs_f64() * 1e6 / 500.0
+            );
         }
     }
 

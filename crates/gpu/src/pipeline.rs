@@ -55,7 +55,11 @@ pub(crate) struct ComputeHead {
 }
 
 #[cfg(windows)]
-type MeshFallback = (Arc<Shader>, Arc<Shader>, ephemeral_shader::emit::MeshAsCompute);
+type MeshFallback = (
+    Arc<Shader>,
+    Arc<Shader>,
+    ephemeral_shader::emit::MeshAsCompute,
+);
 
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
@@ -102,7 +106,8 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static KEPT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
@@ -141,7 +146,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient: (stage == "compute")
+                    .then(|| crate::ambient::role(bytes))
+                    .flatten(),
                 #[cfg(windows)]
                 bakes: bakes(bytes),
                 #[cfg(all(windows, feature = "diagnostics"))]
@@ -197,7 +204,10 @@ impl Shader {
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(
+                        t.host.dxil.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -265,7 +275,9 @@ impl Shader {
     }
 
     fn mesh_fallback(&self) -> Option<&MeshFallback> {
-        self.mesh_fallback.get_or_init(|| self.translate_mesh_fallback()).as_ref()
+        self.mesh_fallback
+            .get_or_init(|| self.translate_mesh_fallback())
+            .as_ref()
     }
 
     fn translate_mesh_fallback(&self) -> Option<MeshFallback> {
@@ -277,33 +289,39 @@ impl Shader {
         let vertex = emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
             .inspect_err(|error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"))
             .ok()?;
-        let compute = self.mesh_stage("compute", Translated {
-            host: compute,
-            threads: None,
-            used: native.used.clone(),
-            stores: native.stores,
-            stores_by_address: native.stores_by_address,
-            picks: Default::default(),
-        });
-        let vertex = self.mesh_stage("vertex", Translated {
-            host: emit::HostShader {
-                stage: ephemeral_shader::HwStage::Vs,
-                dxil: vertex,
-                user_data: Vec::new(),
-                static_samplers: Vec::new(),
-                samplers: Vec::new(),
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: vec![SLOT_MESH_INDICES, SLOT_MESH_VERTICES],
-                root_indexed_views: Vec::new(),
-                half_views: Vec::new(),
+        let compute = self.mesh_stage(
+            "compute",
+            Translated {
+                host: compute,
+                threads: None,
+                used: native.used.clone(),
+                stores: native.stores,
+                stores_by_address: native.stores_by_address,
+                picks: Default::default(),
             },
-            threads: None,
-            used: Vec::new(),
-            stores: false,
-            stores_by_address: false,
-            picks: Default::default(),
-        });
+        );
+        let vertex = self.mesh_stage(
+            "vertex",
+            Translated {
+                host: emit::HostShader {
+                    stage: ephemeral_shader::HwStage::Vs,
+                    dxil: vertex,
+                    user_data: Vec::new(),
+                    static_samplers: Vec::new(),
+                    samplers: Vec::new(),
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: vec![SLOT_MESH_INDICES, SLOT_MESH_VERTICES],
+                    root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                },
+                threads: None,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                picks: Default::default(),
+            },
+        );
         Some((compute, vertex, layout))
     }
 
@@ -333,7 +351,9 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
-        ephemeral_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        ephemeral_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
+            Some(cs.threads)
+        }
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
@@ -456,7 +476,10 @@ fn for_rays(bytes: &[u8]) -> RayOnly {
         RayOnly::Trace
     } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") {
         RayOnly::Reflect
-    } else if has(b"CS_GenerateShadowMasks_Raytraced") || has(b"CS_RTShadowTrace") || has(b"CS_RaytraceShadows") {
+    } else if has(b"CS_GenerateShadowMasks_Raytraced")
+        || has(b"CS_RTShadowTrace")
+        || has(b"CS_RaytraceShadows")
+    {
         RayOnly::ShadowMask
     } else if has(b"CS_TransmissionVolumetrics_Tiled_") {
         // (`_Tiled_<digits>` and `_Tiled_LocalLights_<digits>`; not `_Temporal_Tiled` nor
@@ -489,21 +512,60 @@ enum RayOnly {
 #[cfg(all(test, windows))]
 #[test]
 fn ray_programs_are_known_by_name() {
-    assert_eq!(for_rays(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."), RayOnly::Skin);
-    assert_eq!(for_rays(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."), RayOnly::No);
+    assert_eq!(
+        for_rays(b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0.."),
+        RayOnly::Skin
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."),
+        RayOnly::No
+    );
     assert_eq!(for_rays(b"computeclothSkinning"), RayOnly::No);
-    assert_eq!(for_rays(b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."), RayOnly::Resolve);
-    assert_eq!(for_rays(b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."), RayOnly::Activate);
-    assert_eq!(for_rays(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."), RayOnly::HairVb);
-    assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."), RayOnly::Trace);
-    assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."), RayOnly::No);
-    assert_eq!(for_rays(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."), RayOnly::No);
+    assert_eq!(
+        for_rays(b"..\0CS_RaytracingResolve_Opaque_12345678_Wrapped\0.."),
+        RayOnly::Resolve
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_ScreenProbes_ActivateRays_0_Wrapped\0.."),
+        RayOnly::Activate
+    );
+    assert_eq!(
+        for_rays(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+        RayOnly::HairVb
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed\0.."),
+        RayOnly::Trace
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_ScreenProbes_TraceRays_Voxels\0.."),
+        RayOnly::No
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_ScreenProbes_TraceRays_Fallback\0.."),
+        RayOnly::No
+    );
     assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_x\0.."), RayOnly::Reflect);
-    assert_eq!(for_rays(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."), RayOnly::No);
-    assert_eq!(for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_5dc3b259_Wrapped\0.."), RayOnly::WaterLight);
-    assert_eq!(for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_LocalLights_6f225b64_Wrapped\0.."), RayOnly::WaterLight);
-    assert_eq!(for_rays(b"..\0CS_TransmissionVolumetrics_Temporal_Tiled_c7fd991b_Wrapped\0.."), RayOnly::No);
-    assert_eq!(for_rays(b"..\0CS_TransmissionVolumetrics_GenerateTiles_1aa247ed_Wrapped\0.."), RayOnly::No);
+    assert_eq!(
+        for_rays(b"..\0CS_RaytraceVBuffer_Voxels_RayBinning\0.."),
+        RayOnly::No
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_5dc3b259_Wrapped\0.."),
+        RayOnly::WaterLight
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_TransmissionVolumetrics_Tiled_LocalLights_6f225b64_Wrapped\0.."),
+        RayOnly::WaterLight
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_TransmissionVolumetrics_Temporal_Tiled_c7fd991b_Wrapped\0.."),
+        RayOnly::No
+    );
+    assert_eq!(
+        for_rays(b"..\0CS_TransmissionVolumetrics_GenerateTiles_1aa247ed_Wrapped\0.."),
+        RayOnly::No
+    );
 }
 
 /// Whether a dispatch of `this` is left out because it only serves rays,
@@ -580,14 +642,46 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
 /// output buffer was one of them).
 #[cfg(windows)]
 const BVH_INPUTS: [&str; 41] = [
-    "023439f44041b689", "1a77e876755eff12", "207bf7d2f14a87e6", "2cb480030989538a", "3cf39f4495b908d0",
-    "409e2cddc90b6d0d", "4518151afe8c6c09", "60b09004fef7f2f1", "64fe9fa3cb71d57f", "6b39336022e5e663",
-    "71ab19b0a4669299", "75bd00da58a1615c", "77edaab306206e9a", "81dc252c4d183e30", "822e62ded676ef45",
-    "827b309e779552d7", "82a2ad6d07417d36", "878933b499cfa14d", "8f9eb68d0c6dd5cf", "904e7a51e3fab26c",
-    "90a0692af4320129", "952fd529dd779b27", "96d1ef386a0ddcfb", "9db486cee396e315", "9ffcaff533995118",
-    "a567b9ef845fb680", "aff8936db59182b7", "b5a672a450b321e2", "b8e420aac4197681", "c7213dc64c67638b",
-    "c7aef9c89f12051f", "c968414adaaeb93d", "ca2c77616107b128", "cb90a66c7fe122aa", "cd34b8dd52ee5c0c",
-    "ced45910ad577dcb", "d28b4922384831fe", "d3022ba8427bc72c", "dd24ff46af3ae6ee", "e06a21f3cea46973",
+    "023439f44041b689",
+    "1a77e876755eff12",
+    "207bf7d2f14a87e6",
+    "2cb480030989538a",
+    "3cf39f4495b908d0",
+    "409e2cddc90b6d0d",
+    "4518151afe8c6c09",
+    "60b09004fef7f2f1",
+    "64fe9fa3cb71d57f",
+    "6b39336022e5e663",
+    "71ab19b0a4669299",
+    "75bd00da58a1615c",
+    "77edaab306206e9a",
+    "81dc252c4d183e30",
+    "822e62ded676ef45",
+    "827b309e779552d7",
+    "82a2ad6d07417d36",
+    "878933b499cfa14d",
+    "8f9eb68d0c6dd5cf",
+    "904e7a51e3fab26c",
+    "90a0692af4320129",
+    "952fd529dd779b27",
+    "96d1ef386a0ddcfb",
+    "9db486cee396e315",
+    "9ffcaff533995118",
+    "a567b9ef845fb680",
+    "aff8936db59182b7",
+    "b5a672a450b321e2",
+    "b8e420aac4197681",
+    "c7213dc64c67638b",
+    "c7aef9c89f12051f",
+    "c968414adaaeb93d",
+    "ca2c77616107b128",
+    "cb90a66c7fe122aa",
+    "cd34b8dd52ee5c0c",
+    "ced45910ad577dcb",
+    "d28b4922384831fe",
+    "d3022ba8427bc72c",
+    "dd24ff46af3ae6ee",
+    "e06a21f3cea46973",
     "f16876929fa64f9f",
 ];
 
@@ -607,12 +701,17 @@ const BVH_INPUTS: [&str; 41] = [
 pub(crate) fn bvh_input_skipped(this: This) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("EPHEMERAL_BVH_INPUT_SKIP").is_none_or(|v| v != "0"));
+    let on =
+        *ON.get_or_init(|| std::env::var_os("EPHEMERAL_BVH_INPUT_SKIP").is_none_or(|v| v != "0"));
     #[cfg(feature = "diagnostics")]
     let on = crate::ab::pick("EPHEMERAL_BVH_INPUT_SKIP").unwrap_or(on);
     // Checked after the A/B pick: a running builder always gets its input.
     static BUILDER: OnceLock<bool> = OnceLock::new();
-    if !on || this.is_null() || *BUILDER.get_or_init(|| std::env::var_os("EPHEMERAL_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !on
+        || this.is_null()
+        || *BUILDER
+            .get_or_init(|| std::env::var_os("EPHEMERAL_BVH_BUILDER").is_some_and(|v| v == "1"))
+    {
         return false;
     }
     let p = pipeline(this);
@@ -623,7 +722,11 @@ pub(crate) fn bvh_input_skipped(this: This) -> bool {
     static SINCE: AtomicU64 = AtomicU64::new(0);
     DROPPED.fetch_add(1, Relaxed);
     let (frame, since) = (crate::frame::current(), SINCE.load(Relaxed));
-    if frame >= since + 256 && SINCE.compare_exchange(since, frame, Relaxed, Relaxed).is_ok() {
+    if frame >= since + 256
+        && SINCE
+            .compare_exchange(since, frame, Relaxed, Relaxed)
+            .is_ok()
+    {
         let n = DROPPED.swap(0, Relaxed);
         // (The first count runs from the start, not over 256 frames.)
         if since != 0 {
@@ -647,7 +750,9 @@ pub(crate) fn bvh_input_skipped(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("EPHEMERAL_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this)
+        && *ON
+            .get_or_init(|| std::env::var_os("EPHEMERAL_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -664,7 +769,10 @@ pub(crate) fn builder_rests(why: &'static str) {
     b.rests = crate::frame::current() + 2;
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-        tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
+        tracing::warn!(
+            why,
+            "the ray-tracing structure builder rests for this frame and the next: its stages run all or none"
+        );
     }
 }
 
@@ -679,7 +787,9 @@ pub fn bvh_builder_enabled() -> bool {
 /// what they would make (`EPHEMERAL_BVH_SKIP_OFF=0`: forwarded). RAZDA4A-XEN 61678c50.
 pub fn skip_bvh_builder_rt_off() -> bool {
     static SKIP_WHEN_OFF: OnceLock<bool> = OnceLock::new();
-    *SKIP_WHEN_OFF.get_or_init(|| std::env::var_os("EPHEMERAL_BVH_SKIP_OFF").is_none_or(|v| v != "0")) && !bvh_builder_enabled()
+    *SKIP_WHEN_OFF
+        .get_or_init(|| std::env::var_os("EPHEMERAL_BVH_SKIP_OFF").is_none_or(|v| v != "0"))
+        && !bvh_builder_enabled()
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
@@ -696,7 +806,12 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    let missing: Vec<String> = b
+        .pipelines
+        .iter()
+        .filter(|p| !make::now(p))
+        .map(|p| make::hashes(p))
+        .collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
@@ -757,8 +872,9 @@ fn stores_by_address(program: &ephemeral_shader::NativeProgram) -> bool {
     };
     code.iter().any(|i| {
         matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            && i.name().is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            })
     })
 }
 
@@ -902,6 +1018,7 @@ pub(crate) fn creates_skipped(shaders: &[Arc<Shader>]) -> bool {
 }
 
 #[cfg(not(all(windows, feature = "diagnostics")))]
+#[cfg(windows)]
 pub(crate) fn creates_skipped(_: &[Arc<Shader>]) -> bool {
     false
 }
@@ -949,7 +1066,10 @@ pub(crate) fn note_drop(this: This) {
 pub(crate) fn note_why(why: String) {
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    *drops
+        .get_or_insert_with(HashMap::new)
+        .entry(why)
+        .or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
@@ -1006,7 +1126,12 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
-        rt_only: shaders.iter().filter(|s| s.stage == "compute").map(|s| for_rays(&s.container)).find(|k| *k != RayOnly::No).unwrap_or(RayOnly::No),
+        rt_only: shaders
+            .iter()
+            .filter(|s| s.stage == "compute")
+            .map(|s| for_rays(&s.container))
+            .find(|k| *k != RayOnly::No)
+            .unwrap_or(RayOnly::No),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

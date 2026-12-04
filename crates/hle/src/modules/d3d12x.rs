@@ -17,11 +17,13 @@ extern "system" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
-    ephemeral_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
-    ephemeral_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    ephemeral_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
     #[cfg(windows)]
-    ephemeral_gpu::on_failure(host_gpu_failed);
+    {
+        ephemeral_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
+        ephemeral_gpu::resource::use_page_mapper(super::xmem::map_alias);
+        ephemeral_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+        ephemeral_gpu::on_failure(host_gpu_failed);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     ephemeral_loader::note_on_crash(ephemeral_gpu::clobber::near);
     device::create(adapter, parameters, iid, out)

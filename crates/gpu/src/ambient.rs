@@ -54,7 +54,6 @@
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
 
 use crate::host::{HostList, host};
 
@@ -118,7 +117,9 @@ pub(crate) const TRUE_DEPTH: (u8, u32) = (0, 688);
 /// while it is tried: with it the creases' shade starts to act).
 pub(crate) fn depth_at() -> (u8, u32) {
     static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("EPHEMERAL_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1")) {
+    if *ON
+        .get_or_init(|| std::env::var_os("EPHEMERAL_AMBIENT_TRUE_DEPTH").is_some_and(|v| v == "1"))
+    {
         TRUE_DEPTH
     } else {
         DEPTH
@@ -160,7 +161,9 @@ pub(crate) fn backlight_form(dword: u32, format: i32) -> Option<Form> {
 /// light from behind, though without rays it comes through walls.
 fn backlight_kept() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
-    *SET.get_or_init(|| kept_by(&std::env::var("EPHEMERAL_TRANSLUCENT_BACKLIGHT").unwrap_or_default()))
+    *SET.get_or_init(|| {
+        kept_by(&std::env::var("EPHEMERAL_TRANSLUCENT_BACKLIGHT").unwrap_or_default())
+    })
 }
 
 fn kept_by(set: &str) -> bool {
@@ -208,7 +211,12 @@ enum Set {
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    let number = |t: &str| {
+        t.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
     let pair = |rest: &str| {
         let (a, b) = rest.split_once(':').unwrap_or((rest, ""));
         (number(a), number(b).unwrap_or(0.0))
@@ -252,7 +260,11 @@ fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("EPHEMERAL_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+        set.trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
     })
 }
 
@@ -267,7 +279,11 @@ fn lamps() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("EPHEMERAL_AMBIENT_LAMPS").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(20.0)
+        set.trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v > 0.0)
+            .unwrap_or(20.0)
     })
 }
 
@@ -287,7 +303,12 @@ fn key() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("EPHEMERAL_AMBIENT_KEY").unwrap_or_default();
-        let mut parts = set.split(':').take(2).map(|v| v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0));
+        let mut parts = set.split(':').take(2).map(|v| {
+            v.trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+        });
         match (parts.next().flatten(), parts.next().flatten()) {
             (Some(key), most) => [key, most.unwrap_or(8.0)],
             _ => [0.0, 1.0],
@@ -371,11 +392,18 @@ fn whole_gain(gain: f32, share: f32) -> f32 {
 /// rooms, about 98% of their screen) nothing changes.
 fn outside() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
-    *SET.get_or_init(|| parse_outside(&std::env::var("EPHEMERAL_AMBIENT_OUTSIDE").unwrap_or_default()))
+    *SET.get_or_init(|| {
+        parse_outside(&std::env::var("EPHEMERAL_AMBIENT_OUTSIDE").unwrap_or_default())
+    })
 }
 
 fn parse_outside(set: &str) -> [f32; 2] {
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    let number = |t: &str| {
+        t.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
     let (share, least) = set.split_once(':').unwrap_or((set, ""));
     match number(share) {
         Some(share) => [share, number(least).unwrap_or(0.0)],
@@ -847,10 +875,13 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::dxc::compile(&format!("#define {part}\n{SOURCE}"), entry, "cs_5_1")?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -858,30 +889,39 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
                 ..Default::default()
             };
             device.CreateComputePipelineState(&desc)
         }
     };
-    let keep = pipeline("KEEP", s!("keep"))?;
-    let mean = pipeline("KEEP", s!("mean"))?;
-    let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
-    let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
-    let unshadow = pipeline("UNSHADOW", s!("unshadow"))?;
-    let inside = pipeline("PLACE", s!("inside_share"))?;
+    let keep = pipeline("KEEP", "keep")?;
+    let mean = pipeline("KEEP", "mean")?;
+    let place = pipeline("PLACE", "place")?;
+    let gather = pipeline("GATHER", "gather")?;
+    let raise = pipeline("RAISE", "raise")?;
+    let air = pipeline("AIR", "clear_air")?;
+    let unshadow = pipeline("UNSHADOW", "unshadow")?;
+    let inside = pipeline("PLACE", "inside_share")?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let readback = {
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: 256,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
@@ -961,18 +1001,28 @@ fn pass() -> Option<&'static Pass> {
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
 fn parse_neutral(value: &str) -> Option<f32> {
-    value.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(2.0))
+    value
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.min(2.0))
 }
 
 fn neutral_level() -> Option<f32> {
     static LEVEL: OnceLock<Option<f32>> = OnceLock::new();
-    *LEVEL.get_or_init(|| parse_neutral(&std::env::var("EPHEMERAL_PROBE_NEUTRAL").unwrap_or_default()))
+    *LEVEL.get_or_init(|| {
+        parse_neutral(&std::env::var("EPHEMERAL_PROBE_NEUTRAL").unwrap_or_default())
+    })
 }
 
 const NEUTRAL_SOURCE: &str = r#"
@@ -1003,14 +1053,18 @@ fn pack_neutral(level: f32) -> u32 {
 /// With `EPHEMERAL_PROBE_NEUTRAL`, after the title's resolve of the diffuse
 /// light (`image`, R32_UINT of `desc`'s size, its heap set): that image
 /// becomes the neutral light. False if it is off or not made.
-pub(crate) fn neutral_after(list: &HostList, desc: &D3D12_RESOURCE_DESC, image: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
+pub(crate) fn neutral_after(
+    list: &HostList,
+    desc: &D3D12_RESOURCE_DESC,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+) -> bool {
     let Some(level) = neutral_level() else {
         return false;
     };
     static PASS: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
     let made = PASS.get_or_init(|| {
         let device = &host()?.device;
-        let code = crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1"))
+        let code = crate::dxc::compile(NEUTRAL_SOURCE, "neutral", "cs_5_1")
             .inspect_err(|e| tracing::warn!(error = %e, "no neutral probe light"))
             .ok()?;
         // SAFETY: the shader holds its root signature; the code outlives the creations.
@@ -1018,7 +1072,10 @@ pub(crate) fn neutral_after(list: &HostList, desc: &D3D12_RESOURCE_DESC, image: 
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).ok()?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
                 ..Default::default()
             };
             let pipeline = device.CreateComputePipelineState(&desc).ok()?;
@@ -1133,7 +1190,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let [key, most_gain] = key();
     words[15] = key.to_bits();
     words[16] = most_gain.to_bits();
-    words[17] = if key_inside() && views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
+    words[17] = if key_inside() && views.stencil.is_some() {
+        1.0f32
+    } else {
+        0.0
+    }
+    .to_bits();
     words[18] = if key_air_hold() { 1.0f32 } else { 0.0 }.to_bits();
     words[19] = if key_geo() { 1.0f32 } else { 0.0 }.to_bits();
     words[20] = if key_tint() { 0.6f32 } else { 0.0 }.to_bits();
@@ -1142,7 +1204,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[21] = if key > 0.0 && key_room() { 1.0f32 } else { 0.0 }.to_bits();
     // The estimate outside rooms with the constant (EPHEMERAL_AMBIENT_OUTSIDE):
     // it needs the stencil plane, the points gathered and the rooms' share.
-    let [outside_level, outside_least] = if constant > 0.0 { outside() } else { [0.0, 0.0] };
+    let [outside_level, outside_least] = if constant > 0.0 {
+        outside()
+    } else {
+        [0.0, 0.0]
+    };
     let outdoors = outside_level > 0.0 && views.stencil.is_some();
     words[22] = outside_level.to_bits();
     words[23] = outside_least.to_bits();
@@ -1173,7 +1239,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
                 report_mean(list, pass);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(
+                &pass.air,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                views.slices.div_ceil(2),
+            ),
             // (Recorded by `unshadow`, above; the gather has `clear_backlight`.)
             Role::LampShadows | Role::Gather => {}
             Role::Resolve => {
@@ -1186,7 +1257,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if measure_rooms {
                     run(&pass.inside, 1, 1, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(
+                    &pass.raise,
+                    views.size[0].div_ceil(8),
+                    views.size[1].div_ceil(8),
+                    1,
+                );
             }
         }
     }
@@ -1218,7 +1294,8 @@ fn report_mean(list: &HostList, pass: &Pass) {
                 let [key, most] = key();
                 let geo = m[4];
                 // (`room`: the cells inside a room, and their share.)
-                let (room_geo, room_share, room_mean, room_seen) = (m[8], m[10], m[12], m[11] > 0.0);
+                let (room_geo, room_share, room_mean, room_seen) =
+                    (m[8], m[10], m[12], m[11] > 0.0);
                 let measured = match (key_room(), key_geo()) {
                     (true, true) => room_geo,
                     (true, false) => room_mean,
@@ -1226,8 +1303,16 @@ fn report_mean(list: &HostList, pass: &Pass) {
                     (false, false) => luma,
                 };
                 let valid = if key_room() { room_seen } else { m[3] > 0.0 };
-                let gain = if valid { key_gain(key, most, measured) } else { 1.0 };
-                let air_gain = if key_room() { whole_gain(gain, if room_seen { room_share } else { 0.0 }) } else { gain };
+                let gain = if valid {
+                    key_gain(key, most, measured)
+                } else {
+                    1.0
+                };
+                let air_gain = if key_room() {
+                    whole_gain(gain, if room_seen { room_share } else { 0.0 })
+                } else {
+                    gain
+                };
                 tracing::info!(
                     mean = ?[m[0], m[1], m[2]],
                     luma,
@@ -1338,7 +1423,7 @@ unsafe impl Sync for Clear {}
 fn make_clear(device: &ID3D12Device) -> windows::core::Result<Clear> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |defines: &str| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("{defines}\n{CLEAR_SOURCE}"), s!("clear"), s!("cs_5_1"))?;
+        let code = crate::dxc::compile(&format!("{defines}\n{CLEAR_SOURCE}"), "clear", "cs_5_1")?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1346,7 +1431,10 @@ fn make_clear(device: &ID3D12Device) -> windows::core::Result<Clear> {
             }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
                 ..Default::default()
             };
             device.CreateComputePipelineState(&desc)
@@ -1354,7 +1442,11 @@ fn make_clear(device: &ID3D12Device) -> windows::core::Result<Clear> {
     };
     let packed = pipeline("#define PACKED")?;
     let float = pipeline("")?;
-    Ok(Clear { root: root.ok_or_else(windows::core::Error::empty)?, packed, float })
+    Ok(Clear {
+        root: root.ok_or_else(windows::core::Error::empty)?,
+        packed,
+        float,
+    })
 }
 
 /// After the gather, in `list` with the program's view heap set: `image` (a
@@ -1396,7 +1488,11 @@ pub(crate) fn clear_backlight(
         l.SetComputeRootSignature(&clear.root);
         l.SetComputeRoot32BitConstants(0, 2, size.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
-        l.SetPipelineState(if form == Form::Packed { &clear.packed } else { &clear.float });
+        l.SetPipelineState(if form == Form::Packed {
+            &clear.packed
+        } else {
+            &clear.float
+        });
         l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
@@ -1415,7 +1511,8 @@ mod tests {
         assert_eq!(parse_neutral(" 0.3 "), Some(0.3));
         assert_eq!(parse_neutral("100"), Some(2.0));
         let v = pack_neutral(0.3);
-        let rgb = [v & 511, v >> 9 & 511, v >> 18 & 511].map(|m| m as f32 * 2f32.powi((v >> 27) as i32 - 24));
+        let rgb = [v & 511, v >> 9 & 511, v >> 18 & 511]
+            .map(|m| m as f32 * 2f32.powi((v >> 27) as i32 - 24));
         for (got, want) in rgb.iter().zip([0.3, 0.294, 0.282]) {
             assert!((got - want).abs() < 0.002, "{rgb:?}");
         }
@@ -1465,10 +1562,22 @@ mod tests {
 
     #[test]
     fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
-        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
-        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"..CS_DenoiseShadowMaskLDSPacked_113e2add_Wrapped.."), Some(Role::LampShadows));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."),
+            Some(Role::Resolve)
+        );
+        assert_eq!(
+            role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."),
+            Some(Role::Radiance)
+        );
+        assert_eq!(
+            role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"),
+            Some(Role::Air)
+        );
+        assert_eq!(
+            role(b"..CS_DenoiseShadowMaskLDSPacked_113e2add_Wrapped.."),
+            Some(Role::LampShadows)
+        );
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(role(b"..CS_FinalGather_x.."), Some(Role::Gather));
     }

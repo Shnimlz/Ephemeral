@@ -126,7 +126,9 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
     }
     let chunks = bytes.as_chunks::<4>().0;
     let words = std::array::from_fn(|i| f32::from_le_bytes(chunks[i]));
-    let Some(sample) = Sample::decode(&words, viewport) else { return };
+    let Some(sample) = Sample::decode(&words, viewport) else {
+        return;
+    };
     list.defer_host(move || {
         let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
         // Keep one extra entry to mark overflow. Overflow and ambiguity
@@ -141,8 +143,16 @@ pub(crate) fn take_matching(render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> 
     let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
     let result = unique_match(&candidates, render, jitter);
     if result.is_none() && !candidates.is_empty() {
-        let observed = candidates.first().map(|s| (s.viewport, s.projection_offset));
-        tracing::debug!(?render, ?jitter, ?observed, candidates = candidates.len(), "no unique camera for the host upscale");
+        let observed = candidates
+            .first()
+            .map(|s| (s.viewport, s.projection_offset));
+        tracing::debug!(
+            ?render,
+            ?jitter,
+            ?observed,
+            candidates = candidates.len(),
+            "no unique camera for the host upscale"
+        );
     }
     candidates.clear();
     result
@@ -156,7 +166,9 @@ fn unique_match(candidates: &[Sample], render: [u32; 2], jitter: [f32; 2]) -> Op
     if candidates.len() > MAX_CANDIDATES {
         return None;
     }
-    let mut fits = candidates.iter().filter(|candidate| candidate.matches(render, jitter));
+    let mut fits = candidates
+        .iter()
+        .filter(|candidate| candidate.matches(render, jitter));
     let pose = fits.next()?.pose;
     fits.all(|candidate| candidate.pose == pose).then_some(pose)
 }
@@ -168,10 +180,7 @@ mod tests {
     fn words() -> [f32; 52] {
         let mut words = [0.0; 52];
         words[..16].copy_from_slice(&[
-            0.0, -1.0, 0.0, 0.0,
-            1.0,  0.0, 0.0, 0.0,
-            0.0,  0.0, 1.0, 0.0,
-            0.0,  0.0, 0.0, 1.0,
+            0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
         words[16] = 1.2;
         words[21] = 2.0;
@@ -179,10 +188,7 @@ mod tests {
         words[25] = 0.75 / 1080.0;
         words[27] = -1.0;
         words[32..48].copy_from_slice(&[
-            0.0, 1.0, 0.0, 0.0,
-           -1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
         words[48..].copy_from_slice(&[20.0, 40.0, -10.0, 1.0]);
         words

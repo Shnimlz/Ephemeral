@@ -562,6 +562,7 @@ impl Recorder {
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
         // SAFETY: a live buffer.
         let va = if is_buffer {
+            // SAFETY: The descriptor identifies this live resource as a buffer.
             unsafe { object.GetGPUVirtualAddress() }
         } else {
             0

@@ -49,7 +49,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) fn deadline() -> Option<u64> {
     static D: OnceLock<Option<u64>> = OnceLock::new();
     *D.get_or_init(|| {
-        std::env::var("EPHEMERAL_CARD_COMPARE_HOT").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&d| d > 0)
+        std::env::var("EPHEMERAL_CARD_COMPARE_HOT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&d| d > 0)
     })
 }
 
@@ -59,7 +62,10 @@ pub(super) fn deadline() -> Option<u64> {
 pub(super) fn hot_span() -> u64 {
     static SPAN: OnceLock<u64> = OnceLock::new();
     *SPAN.get_or_init(|| {
-        std::env::var("EPHEMERAL_CARD_COMPARE_HOT_SPAN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90)
+        std::env::var("EPHEMERAL_CARD_COMPARE_HOT_SPAN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(90)
     })
 }
 
@@ -73,7 +79,10 @@ pub(super) fn hot_span() -> u64 {
 pub(super) fn every() -> Option<u64> {
     static EVERY: OnceLock<Option<u64>> = OnceLock::new();
     *EVERY.get_or_init(|| {
-        std::env::var("EPHEMERAL_CARD_COMPARE_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&d| d > 0)
+        std::env::var("EPHEMERAL_CARD_COMPARE_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&d| d > 0)
     })
 }
 
@@ -83,7 +92,9 @@ pub(super) fn every() -> Option<u64> {
 /// cost: shaders' writes to such pieces may then never reach title memory).
 pub(super) fn ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_CARD_COMPARE_EVERY_AHEAD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("EPHEMERAL_CARD_COMPARE_EVERY_AHEAD").is_none_or(|v| v != "0")
+    })
 }
 
 /// What [`every`] goes by: for each declared range the submission whose
@@ -178,7 +189,11 @@ impl Lean {
             // compared ahead of any send that hashes it again before the
             // range is next read whole.
             let cold = self.cold.entry(copy).or_default();
-            let c = cold.entry((first, pieces)).or_insert_with(|| Cold { from: bytes.0, to: bytes.1, read: Default::default() });
+            let c = cold.entry((first, pieces)).or_insert_with(|| Cold {
+                from: bytes.0,
+                to: bytes.1,
+                read: Default::default(),
+            });
             (c.from, c.to) = bytes;
             c.read.clear();
         } else {
@@ -213,7 +228,8 @@ impl Lean {
         let Some(cold) = self.cold.get_mut(&copy) else {
             return Vec::new();
         };
-        let mut out: std::collections::BTreeMap<u32, (u32, u32)> = std::collections::BTreeMap::new();
+        let mut out: std::collections::BTreeMap<u32, (u32, u32)> =
+            std::collections::BTreeMap::new();
         for (&(first, pieces), c) in cold.iter_mut() {
             let (lo, hi) = (first, first + pieces);
             let mut take = |p: u32| {
@@ -231,7 +247,10 @@ impl Lean {
                 }
             }
         }
-        let out: Vec<(u32, u32, u32)> = out.into_iter().map(|(p, (from, to))| (p, from, to)).collect();
+        let out: Vec<(u32, u32, u32)> = out
+            .into_iter()
+            .map(|(p, (from, to))| (p, from, to))
+            .collect();
         LEAN_STATS[lean_stat::AHEAD].fetch_add(out.len() as u64, Ordering::Relaxed);
         out
     }
@@ -243,14 +262,22 @@ impl Lean {
     fn prune(&mut self, number: u64, every: u64) {
         let cold = &self.cold;
         self.whole.retain(|&(copy, first, pieces), n| {
-            *n + 64 * every >= number || cold.get(&copy).is_some_and(|c| c.contains_key(&(first, pieces)))
+            *n + 64 * every >= number
+                || cold
+                    .get(&copy)
+                    .is_some_and(|c| c.contains_key(&(first, pieces)))
         });
         self.changed.retain(|_, c| !c.is_empty());
     }
 
     /// Submission `number`'s compare found `piece` of `copy` changed.
     pub(super) fn found(&mut self, copy: u64, piece: u32, number: u64) {
-        let at = self.changed.entry(copy).or_default().entry(piece).or_insert(number);
+        let at = self
+            .changed
+            .entry(copy)
+            .or_default()
+            .entry(piece)
+            .or_insert(number);
         *at = (*at).max(number);
     }
 }
@@ -260,7 +287,10 @@ pub(super) fn lean_line(frames: f64) {
     let Some(every) = every() else {
         return;
     };
-    let s: Vec<f64> = LEAN_STATS.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let s: Vec<f64> = LEAN_STATS
+        .iter()
+        .map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames)
+        .collect();
     tracing::info!(
         "declared ranges read whole once in {every} submissions (EPHEMERAL_CARD_COMPARE_EVERY, hot for {} submissions) per frame: {:.1} read whole, \
          {:.1} read in their hot pieces only, {:.0} pieces read of those, {:.0} left; {:.1} pieces left so compared ahead of \
@@ -314,7 +344,13 @@ pub(super) fn line(frames: f64) {
     let s: Vec<u64> = STATS
         .iter()
         .enumerate()
-        .map(|(i, v)| if i == stat::OWED { v.load(Ordering::Relaxed) } else { v.swap(0, Ordering::Relaxed) })
+        .map(|(i, v)| {
+            if i == stat::OWED {
+                v.load(Ordering::Relaxed)
+            } else {
+                v.swap(0, Ordering::Relaxed)
+            }
+        })
         .collect();
     let f = |i: usize| s[i] as f64 / frames;
     tracing::info!(
@@ -407,7 +443,12 @@ pub(super) struct Book<S, C> {
 
 impl<S: Clone, C> Default for Book<S, C> {
     fn default() -> Self {
-        Book { copies: HashMap::new(), uncovered: BTreeMap::new(), covers: Vec::new(), plans: 0 }
+        Book {
+            copies: HashMap::new(),
+            uncovered: BTreeMap::new(),
+            covers: Vec::new(),
+            plans: 0,
+        }
     }
 }
 
@@ -441,14 +482,25 @@ impl<S: Clone, C> Book<S, C> {
                 let copy = self.copies.get(&s.copy);
                 s.pieces
                     .iter()
-                    .map(|&(p, ..)| !flown || copy.and_then(|c| c.changed.get(&p)).is_some_and(|&n| n + span >= number))
+                    .map(|&(p, ..)| {
+                        !flown
+                            || copy
+                                .and_then(|c| c.changed.get(&p))
+                                .is_some_and(|&n| n + span >= number)
+                    })
                     .collect()
             })
             .collect();
         let read: std::collections::HashSet<(u64, u32)> = spans
             .iter()
             .zip(&chosen)
-            .flat_map(|(s, c)| s.pieces.iter().zip(c).filter(|(_, c)| **c).map(|(p, _)| (s.copy, p.0)))
+            .flat_map(|(s, c)| {
+                s.pieces
+                    .iter()
+                    .zip(c)
+                    .filter(|(_, c)| **c)
+                    .map(|(p, _)| (s.copy, p.0))
+            })
             .collect();
         let mut covers = Vec::new();
         for (&copy, state) in &mut self.copies {
@@ -491,7 +543,14 @@ impl<S: Clone, C> Book<S, C> {
                 match state.owed.get_mut(&p) {
                     Some(o) => (o.lo, o.hi) = (o.lo.min(lo), o.hi.max(hi)),
                     None => {
-                        state.owed.insert(p, Owed { first: number, lo, hi });
+                        state.owed.insert(
+                            p,
+                            Owed {
+                                first: number,
+                                lo,
+                                hi,
+                            },
+                        );
                         *self.uncovered.entry(number).or_insert(0) += 1;
                     }
                 }
@@ -520,7 +579,11 @@ impl<S: Clone, C> Book<S, C> {
     /// `value`; `payload` lands with the first flight that owed one of them.
     pub(super) fn add_cover(&mut self, value: u64, taken: &[Taken<S>], payload: C) {
         let oldest = taken.iter().map(|t| t.3.first).min().unwrap_or(0);
-        self.covers.push(Cover { value, oldest, payload });
+        self.covers.push(Cover {
+            value,
+            oldest,
+            payload,
+        });
     }
 
     /// A compare of submission `number` found the piece changed.
@@ -538,7 +601,13 @@ impl<S: Clone, C> Book<S, C> {
         if self.uncovered.range(..=flight).next().is_some() {
             return Hold::Uncovered;
         }
-        match self.covers.iter().filter(|c| c.oldest <= flight && c.value > completed).map(|c| c.value).max() {
+        match self
+            .covers
+            .iter()
+            .filter(|c| c.oldest <= flight && c.value > completed)
+            .map(|c| c.value)
+            .max()
+        {
             Some(value) => Hold::Cover(value),
             None => Hold::Free,
         }
@@ -567,7 +636,10 @@ impl<S: Clone, C> Book<S, C> {
     /// Covers not landed yet, and the first submission that owed a piece of
     /// the oldest of them.
     pub(super) fn waiting(&self) -> (usize, Option<u64>) {
-        (self.covers.len(), self.covers.iter().map(|c| c.oldest).min())
+        (
+            self.covers.len(),
+            self.covers.iter().map(|c| c.oldest).min(),
+        )
     }
 
     /// Copies with nothing owed and nothing found lately go (their numbers
@@ -596,7 +668,13 @@ mod tests {
     use super::{Book, Hold, Span};
 
     fn span(copy: u64, pieces: std::ops::Range<u32>) -> Span<()> {
-        Span { copy, handle: (), pieces: pieces.map(|p| (p, p as usize * 65536, (p as usize + 1) * 65536)).collect() }
+        Span {
+            copy,
+            handle: (),
+            pieces: pieces
+                .map(|p| (p, p as usize * 65536, (p as usize + 1) * 65536))
+                .collect(),
+        }
     }
 
     /// A piece found changed is read after every submission that declares
@@ -609,7 +687,11 @@ mod tests {
         const B: (u32, u32) = (0, 0);
         // The first time, and again when the count has passed: whole.
         assert_eq!(lean.plan(10, 30, 90, 7, 100, 8, B), None);
-        assert_eq!(lean.plan(11, 30, 90, 7, 100, 8, B), Some(vec![false; 8]), "nothing found changed yet");
+        assert_eq!(
+            lean.plan(11, 30, 90, 7, 100, 8, B),
+            Some(vec![false; 8]),
+            "nothing found changed yet"
+        );
         // Another range of the same copy has its own count.
         assert_eq!(lean.plan(11, 30, 90, 7, 0, 4, B), None);
         // A piece found changed is read by every compare for the span, in the ranges that hold it.
@@ -619,11 +701,18 @@ mod tests {
         hot[3] = true;
         assert_eq!(lean.plan(12, 30, 90, 7, 100, 8, B), Some(hot.clone()));
         assert_eq!(lean.plan(39, 30, 90, 7, 100, 8, B), Some(hot.clone()));
-        assert_eq!(lean.plan(40, 30, 90, 7, 100, 8, B), None, "thirty submissions after the last whole one");
+        assert_eq!(
+            lean.plan(40, 30, 90, 7, 100, 8, B),
+            None,
+            "thirty submissions after the last whole one"
+        );
         assert_eq!(lean.plan(41, 30, 90, 7, 100, 8, B), Some(hot));
         // Past the span it is cold again.
         assert_eq!(lean.plan(41 + 61, 30, 90, 7, 100, 8, B), None);
-        assert_eq!(lean.plan(41 + 62, 30, 90, 7, 100, 8, B), Some(vec![false; 8]));
+        assert_eq!(
+            lean.plan(41 + 62, 30, 90, 7, 100, 8, B),
+            Some(vec![false; 8])
+        );
         // Another copy knows nothing of it.
         assert_eq!(lean.plan(12, 30, 90, 8, 100, 8, B), None);
     }
@@ -682,10 +771,22 @@ mod tests {
         book.found(1, 1, 0);
         let p = book.plan(2, 100, 10, &[span(1, 0..2)], &none, true);
         assert_eq!(p.chosen, vec![vec![false, true]]);
-        assert_eq!(p.covers.iter().map(|t| (t.2, t.3.first)).collect::<Vec<_>>(), vec![(1, 1)]);
+        assert_eq!(
+            p.covers
+                .iter()
+                .map(|t| (t.2, t.3.first))
+                .collect::<Vec<_>>(),
+            vec![(1, 1)]
+        );
         // Piece 0 stays owed by submission 1 (not 2), so 1 is held.
         assert_eq!(book.hold(1, u64::MAX), Hold::Uncovered);
-        assert_eq!(book.take_all().iter().map(|t| (t.2, t.3.first)).collect::<Vec<_>>(), vec![(0, 1)]);
+        assert_eq!(
+            book.take_all()
+                .iter()
+                .map(|t| (t.2, t.3.first))
+                .collect::<Vec<_>>(),
+            vec![(0, 1)]
+        );
         assert_eq!(book.hold(2, 0), Hold::Free);
     }
 
@@ -725,7 +826,8 @@ mod tests {
             let mut title = [0u64; PIECES as usize];
             let mut version = 0u64;
             // Flights in the line: number, own flagged pieces, writes.
-            let mut line: std::collections::VecDeque<(u64, Vec<u32>, Vec<(u32, u64)>)> = Default::default();
+            let mut line: std::collections::VecDeque<(u64, Vec<u32>, Vec<(u32, u64)>)> =
+                Default::default();
             let mut cover_value = 0u64;
             // The card runs in order; `ran` is the last submission run and
             // covers are done as soon as they are put on the queue (they run
@@ -752,9 +854,16 @@ mod tests {
                 }
                 declared.sort_unstable();
                 declared.dedup();
-                let sent: Vec<u32> = (0..rand(3)).map(|_| rand(u64::from(PIECES)) as u32).collect();
-                let spans = [Span { copy: 1, handle: (), pieces: declared.iter().map(|&p| (p, 0, 1)).collect() }];
-                let planned = book.plan(number, deadline, 6, &spans, &|_, p| sent.contains(&p), true);
+                let sent: Vec<u32> = (0..rand(3))
+                    .map(|_| rand(u64::from(PIECES)) as u32)
+                    .collect();
+                let spans = [Span {
+                    copy: 1,
+                    handle: (),
+                    pieces: declared.iter().map(|&p| (p, 0, 1)).collect(),
+                }];
+                let planned =
+                    book.plan(number, deadline, 6, &spans, &|_, p| sent.contains(&p), true);
                 // The cover, ahead of the sends.
                 let covered: Vec<u32> = planned.covers.iter().map(|t| t.2).collect();
                 let flagged = compare(&covered, &card, &mut stored);
@@ -774,7 +883,12 @@ mod tests {
                     }
                 }
                 // The submission's own compare reads the chosen pieces.
-                let chosen: Vec<u32> = declared.iter().zip(&planned.chosen[0]).filter(|(_, c)| **c).map(|(p, _)| *p).collect();
+                let chosen: Vec<u32> = declared
+                    .iter()
+                    .zip(&planned.chosen[0])
+                    .filter(|(_, c)| **c)
+                    .map(|(p, _)| *p)
+                    .collect();
                 let own = compare(&chosen, &card, &mut stored);
                 line.push_back((number, own, writes));
                 // The landing thread, now and then; with the card idle (a
@@ -799,12 +913,18 @@ mod tests {
                     }
                     let (flight, own, writes) = line.pop_front().unwrap();
                     // Fetched now: whatever the card holds.
-                    for p in own.iter().chain(book.take_landed(flight, cover_value).iter().flatten()) {
+                    for p in own
+                        .iter()
+                        .chain(book.take_landed(flight, cover_value).iter().flatten())
+                    {
                         title[*p as usize] = card[*p as usize];
                         book.found(1, *p, flight);
                     }
                     for (p, v) in writes {
-                        assert!(title[p as usize] >= v, "D {deadline}: flight {flight}'s write {v} of piece {p} is not in title memory");
+                        assert!(
+                            title[p as usize] >= v,
+                            "D {deadline}: flight {flight}'s write {v} of piece {p} is not in title memory"
+                        );
                     }
                     landings += 1;
                 }
@@ -856,7 +976,12 @@ mod tests {
     /// Checked at every landing: title memory holds every write of the
     /// flight's shaders, and no title byte is older than the title last
     /// wrote it. Returns the landings, or what went wrong.
-    fn relay_model(seed: u64, deadline: u64, copy_queue: bool, flaws: Flaws) -> Result<u32, String> {
+    fn relay_model(
+        seed: u64,
+        deadline: u64,
+        copy_queue: bool,
+        flaws: Flaws,
+    ) -> Result<u32, String> {
         const PIECES: usize = 10;
         let mut seed = seed | 1;
         let mut rand = move |n: u64| {
@@ -866,7 +991,12 @@ mod tests {
             seed % n
         };
         let mut book: Book<(), (u64, u64)> = Book::default();
-        let (mut card, mut stored, mut held, mut title) = ([(0, 0); PIECES], [(0, 0); PIECES], [(0, 0); PIECES], [(0, 0); PIECES]);
+        let (mut card, mut stored, mut held, mut title) = (
+            [(0, 0); PIECES],
+            [(0, 0); PIECES],
+            [(0, 0); PIECES],
+            [(0, 0); PIECES],
+        );
         let mut newest_title = [0u64; PIECES];
         let (mut queue, mut ran): (Vec<Op>, usize) = (Vec::new(), 0);
         let (mut covers_done, mut flights_done) = (0u64, 0u64);
@@ -874,18 +1004,30 @@ mod tests {
         let (mut dirty, mut sent): (Vec<usize>, Vec<(u64, usize)>) = (Vec::new(), Vec::new());
         let (mut order, mut known, mut covers, mut version) = (0u64, 0u64, 0u64, 0u64);
         // Flights in the line: number, sends it ran behind, its writes.
-        let mut line: std::collections::VecDeque<(u64, u64, Vec<(usize, u64)>)> = Default::default();
+        let mut line: std::collections::VecDeque<(u64, u64, Vec<(usize, u64)>)> =
+            Default::default();
         let mut landings = 0;
-        let compare = |pieces: &[u32], card: &[Cells; PIECES], stored: &mut [Cells; PIECES]| -> Vec<u32> {
-            let flagged = pieces.iter().copied().filter(|&p| card[p as usize] != stored[p as usize]).collect();
-            for &p in pieces {
-                stored[p as usize] = card[p as usize];
-            }
-            flagged
-        };
+        let compare =
+            |pieces: &[u32], card: &[Cells; PIECES], stored: &mut [Cells; PIECES]| -> Vec<u32> {
+                let flagged = pieces
+                    .iter()
+                    .copied()
+                    .filter(|&p| card[p as usize] != stored[p as usize])
+                    .collect();
+                for &p in pieces {
+                    stored[p as usize] = card[p as usize];
+                }
+                flagged
+            };
         // The card goes on to `to`.
-        let run = |to: usize, queue: &[Op], ran: &mut usize, card: &mut [Cells; PIECES], stored: &mut [Cells; PIECES],
-                       flags: &mut HashMap<(bool, u64), Vec<u32>>, covers_done: &mut u64, flights_done: &mut u64| {
+        let run = |to: usize,
+                   queue: &[Op],
+                   ran: &mut usize,
+                   card: &mut [Cells; PIECES],
+                   stored: &mut [Cells; PIECES],
+                   flags: &mut HashMap<(bool, u64), Vec<u32>>,
+                   covers_done: &mut u64,
+                   flights_done: &mut u64| {
             while *ran < to {
                 match &queue[*ran] {
                     Op::Cover(id, pieces) => {
@@ -923,17 +1065,35 @@ mod tests {
             }
             declared.sort_unstable();
             declared.dedup();
-            let spans = [Span { copy: 1, handle: (), pieces: declared.iter().map(|&p| (p, 0, 1)).collect() }];
+            let spans = [Span {
+                copy: 1,
+                handle: (),
+                pieces: declared.iter().map(|&p| (p, 0, 1)).collect(),
+            }];
             let rehashed = dirty.clone();
-            let planned = book.plan(number, deadline, 6, &spans, &|_, p| rehashed.contains(&(p as usize)), true);
+            let planned = book.plan(
+                number,
+                deadline,
+                6,
+                &spans,
+                &|_, p| rehashed.contains(&(p as usize)),
+                true,
+            );
             // `card_dirty` lets go of notes no merge needs; the taking is
             // numbered.
             sent.retain(|s| s.0 > known);
             order += 1;
             if !planned.covers.is_empty() {
                 covers += 1;
-                queue.push(Op::Cover(covers, planned.covers.iter().map(|t| t.2).collect()));
-                let behind = if flaws.cover_behind_its_sends { order } else { order - 1 };
+                queue.push(Op::Cover(
+                    covers,
+                    planned.covers.iter().map(|t| t.2).collect(),
+                ));
+                let behind = if flaws.cover_behind_its_sends {
+                    order
+                } else {
+                    order - 1
+                };
                 book.add_cover(covers, &planned.covers, (covers, behind));
             }
             for p in dirty.drain(..) {
@@ -948,12 +1108,26 @@ mod tests {
                     writes.push((p as usize, version));
                 }
             }
-            let chosen = declared.iter().zip(&planned.chosen[0]).filter(|(_, c)| **c).map(|(p, _)| *p).collect();
+            let chosen = declared
+                .iter()
+                .zip(&planned.chosen[0])
+                .filter(|(_, c)| **c)
+                .map(|(p, _)| *p)
+                .collect();
             queue.push(Op::Own(number, chosen));
             line.push_back((number, order, writes));
             // The card gets on some way.
             let to = (ran + rand(12) as usize).min(queue.len());
-            run(to, &queue, &mut ran, &mut card, &mut stored, &mut flags, &mut covers_done, &mut flights_done);
+            run(
+                to,
+                &queue,
+                &mut ran,
+                &mut card,
+                &mut stored,
+                &mut flags,
+                &mut covers_done,
+                &mut flights_done,
+            );
             if rand(2) == 0 {
                 continue;
             }
@@ -988,7 +1162,16 @@ mod tests {
                     }
                 } else {
                     // Behind everything sent.
-                    run(queue.len(), &queue, &mut ran, &mut card, &mut stored, &mut flags, &mut covers_done, &mut flights_done);
+                    run(
+                        queue.len(),
+                        &queue,
+                        &mut ran,
+                        &mut card,
+                        &mut stored,
+                        &mut flags,
+                        &mut covers_done,
+                        &mut flights_done,
+                    );
                     after = order;
                 }
                 for p in fetched.iter().map(|&p| p as usize) {
@@ -1004,11 +1187,15 @@ mod tests {
                 known = known.max(after);
                 for (p, v) in writes {
                     if title[p].0 < v {
-                        return Err(format!("flight {flight}'s write {v} of piece {p} is not in title memory"));
+                        return Err(format!(
+                            "flight {flight}'s write {v} of piece {p} is not in title memory"
+                        ));
                     }
                 }
                 if let Some(p) = (0..PIECES).find(|&p| title[p].1 != newest_title[p]) {
-                    return Err(format!("landing flight {flight}: the title's byte of piece {p} went back"));
+                    return Err(format!(
+                        "landing flight {flight}: the title's byte of piece {p} went back"
+                    ));
                 }
                 landings += 1;
             }
@@ -1046,20 +1233,31 @@ mod tests {
             seed % n
         };
         let mut lean = super::Lean::default();
-        let (mut card, mut stored, mut held, mut title) = ([(0u64, 0u64); PIECES], [(0, 0); PIECES], [(0, 0); PIECES], [(0, 0); PIECES]);
-        let compare = |pieces: &[u32], card: &[Cells; PIECES], stored: &mut [Cells; PIECES]| -> Vec<u32> {
-            let flagged = pieces.iter().copied().filter(|&p| card[p as usize] != stored[p as usize]).collect();
-            for &p in pieces {
-                stored[p as usize] = card[p as usize];
-            }
-            flagged
-        };
+        let (mut card, mut stored, mut held, mut title) = (
+            [(0u64, 0u64); PIECES],
+            [(0, 0); PIECES],
+            [(0, 0); PIECES],
+            [(0, 0); PIECES],
+        );
+        let compare =
+            |pieces: &[u32], card: &[Cells; PIECES], stored: &mut [Cells; PIECES]| -> Vec<u32> {
+                let flagged = pieces
+                    .iter()
+                    .copied()
+                    .filter(|&p| card[p as usize] != stored[p as usize])
+                    .collect();
+                for &p in pieces {
+                    stored[p as usize] = card[p as usize];
+                }
+                flagged
+            };
         let mut version = 0u64;
         let mut dirty: Vec<u32> = Vec::new();
         // Every shader write: piece, version, flight.
         let mut writes: Vec<(u32, u64, u64)> = Vec::new();
         // Flights in the line: number, flagged pieces, ranges read whole.
-        let mut line: std::collections::VecDeque<(u64, Vec<u32>, Vec<(u32, u32)>)> = Default::default();
+        let mut line: std::collections::VecDeque<(u64, Vec<u32>, Vec<(u32, u32)>)> =
+            Default::default();
         let mut landings = 0;
         let mut land = |line: &mut std::collections::VecDeque<(u64, Vec<u32>, Vec<(u32, u32)>)>,
                         card: &[Cells; PIECES],
@@ -1077,9 +1275,9 @@ mod tests {
                     lean.found(1, p as u32, flight);
                 }
                 for &(first, pieces) in &wholes {
-                    let late = writes
-                        .iter()
-                        .find(|&&(p, v, by)| by <= flight && first <= p && p < first + pieces && title[p as usize].0 < v);
+                    let late = writes.iter().find(|&&(p, v, by)| {
+                        by <= flight && first <= p && p < first + pieces && title[p as usize].0 < v
+                    });
                     if let Some((p, v, by)) = late {
                         return Err(format!(
                             "flight {flight} read piece {first}+{pieces} whole and landed, flight {by}'s write {v} of piece {p} is not in title memory"
@@ -1107,7 +1305,11 @@ mod tests {
             // Ahead of the sends, the pieces they hash again that a compare left.
             if fix && !dirty.is_empty() {
                 let runs: Vec<(u32, u32)> = dirty.iter().map(|&p| (p, p + 1)).collect();
-                let ahead: Vec<u32> = lean.ahead(1, Some(&runs)).into_iter().map(|a| a.0).collect();
+                let ahead: Vec<u32> = lean
+                    .ahead(1, Some(&runs))
+                    .into_iter()
+                    .map(|a| a.0)
+                    .collect();
                 flagged.extend(compare(&ahead, &card, &mut stored));
             }
             // The sends hash the pieces again.
@@ -1115,7 +1317,9 @@ mod tests {
                 card[p].1 = held[p].1;
                 stored[p] = card[p];
             }
-            let mut ranges: Vec<(u32, u32)> = (0..1 + rand(2)).map(|_| RANGES[rand(RANGES.len() as u64) as usize]).collect();
+            let mut ranges: Vec<(u32, u32)> = (0..1 + rand(2))
+                .map(|_| RANGES[rand(RANGES.len() as u64) as usize])
+                .collect();
             ranges.dedup();
             let mut read: Vec<u32> = Vec::new();
             let mut wholes = Vec::new();
@@ -1126,7 +1330,12 @@ mod tests {
                         read.extend(first..first + pieces);
                         wholes.push((first, pieces));
                     }
-                    Some(chosen) => read.extend((first..first + pieces).zip(chosen).filter(|(_, c)| *c).map(|(p, _)| p)),
+                    Some(chosen) => read.extend(
+                        (first..first + pieces)
+                            .zip(chosen)
+                            .filter(|(_, c)| *c)
+                            .map(|(p, _)| p),
+                    ),
                 }
             }
             read.sort_unstable();
@@ -1153,7 +1362,18 @@ mod tests {
             let mut read = Vec::new();
             let mut wholes = Vec::new();
             for &(first, pieces) in &RANGES {
-                if lean.plan(number, every, 6, 1, first, pieces, (first * 65536, (first + pieces) * 65536)).is_none() {
+                if lean
+                    .plan(
+                        number,
+                        every,
+                        6,
+                        1,
+                        first,
+                        pieces,
+                        (first * 65536, (first + pieces) * 65536),
+                    )
+                    .is_none()
+                {
                     read.extend(first..first + pieces);
                     wholes.push((first, pieces));
                 }
@@ -1165,7 +1385,10 @@ mod tests {
             land(&mut line, &card, &mut held, &mut title, &mut lean, &writes)?;
         }
         if let Some(p) = (0..PIECES).find(|&p| title[p].0 != card[p].0) {
-            return Err(format!("at the end piece {p} holds the shaders' {} on the card and {} in title memory", card[p].0, title[p].0));
+            return Err(format!(
+                "at the end piece {p} holds the shaders' {} on the card and {} in title memory",
+                card[p].0, title[p].0
+            ));
         }
         Ok(landings)
     }
@@ -1175,15 +1398,33 @@ mod tests {
     /// writes the sends' hashes took in, never to land.
     #[test]
     fn no_write_is_lost_to_a_send_with_ranges_read_whole_once_in_so_many() {
-        let seeds = [0x9e37_79b9_7f4a_7c15u64, 0x2545_f491_4f6c_dd1d, 0xd1b5_4a32_d192_ed03, 7, 12345, 99, 31337];
+        let seeds = [
+            0x9e37_79b9_7f4a_7c15u64,
+            0x2545_f491_4f6c_dd1d,
+            0xd1b5_4a32_d192_ed03,
+            7,
+            12345,
+            99,
+            31337,
+        ];
         for every in [1u64, 2, 3, 5, 8, 30] {
             for &seed in &seeds {
                 let landed = lean_model(seed, every, true);
-                assert!(landed.as_ref().is_ok_and(|&n| n > 100), "every {every}, seed {seed}: {landed:?}");
+                assert!(
+                    landed.as_ref().is_ok_and(|&n| n > 100),
+                    "every {every}, seed {seed}: {landed:?}"
+                );
             }
         }
-        let caught = seeds.iter().any(|&seed| [2u64, 3, 5, 8, 30].iter().any(|&every| lean_model(seed, every, false).is_err()));
-        assert!(caught, "the model sees a write lost to a send without the compares ahead of it");
+        let caught = seeds.iter().any(|&seed| {
+            [2u64, 3, 5, 8, 30]
+                .iter()
+                .any(|&every| lean_model(seed, every, false).is_err())
+        });
+        assert!(
+            caught,
+            "the model sees a write lost to a send without the compares ahead of it"
+        );
     }
 
     /// `Lean::ahead`: of a range left in part, the pieces the sends hash
@@ -1193,22 +1434,48 @@ mod tests {
     fn pieces_left_by_a_compare_are_compared_ahead_of_a_send_once() {
         let mut lean = super::Lean::default();
         assert_eq!(lean.plan(1, 30, 90, 7, 10, 8, (100, 900)), None);
-        assert!(lean.ahead(7, Some(&[(0, 100)])).is_empty(), "read whole after its lists");
-        assert_eq!(lean.plan(2, 30, 90, 7, 10, 8, (100, 900)), Some(vec![false; 8]));
+        assert!(
+            lean.ahead(7, Some(&[(0, 100)])).is_empty(),
+            "read whole after its lists"
+        );
+        assert_eq!(
+            lean.plan(2, 30, 90, 7, 10, 8, (100, 900)),
+            Some(vec![false; 8])
+        );
         assert!(lean.ahead(8, None).is_empty(), "another copy");
-        assert_eq!(lean.ahead(7, Some(&[(0, 11), (12, 14), (17, 40)])), vec![(10, 100, 900), (12, 100, 900), (13, 100, 900), (17, 100, 900)]);
-        assert!(lean.ahead(7, Some(&[(10, 11)])).is_empty(), "compared already");
+        assert_eq!(
+            lean.ahead(7, Some(&[(0, 11), (12, 14), (17, 40)])),
+            vec![
+                (10, 100, 900),
+                (12, 100, 900),
+                (13, 100, 900),
+                (17, 100, 900)
+            ]
+        );
+        assert!(
+            lean.ahead(7, Some(&[(10, 11)])).is_empty(),
+            "compared already"
+        );
         // Declared again: its pieces may be written again.
-        assert_eq!(lean.plan(3, 30, 90, 7, 10, 8, (100, 900)), Some(vec![false; 8]));
+        assert_eq!(
+            lean.plan(3, 30, 90, 7, 10, 8, (100, 900)),
+            Some(vec![false; 8])
+        );
         assert_eq!(lean.ahead(7, Some(&[(10, 11)])), vec![(10, 100, 900)]);
         // Two ranges hold a piece: the offsets of both.
         assert_eq!(lean.plan(3, 30, 90, 7, 12, 2, (2000, 3000)), None);
-        assert_eq!(lean.plan(4, 30, 90, 7, 12, 2, (2000, 3000)), Some(vec![false; 2]));
+        assert_eq!(
+            lean.plan(4, 30, 90, 7, 12, 2, (2000, 3000)),
+            Some(vec![false; 2])
+        );
         assert_eq!(lean.ahead(7, Some(&[(12, 13)])), vec![(12, 100, 3000)]);
         // All of it hot: read after its lists, nothing left.
         lean.found(7, 12, 4);
         lean.found(7, 13, 4);
-        assert_eq!(lean.plan(5, 30, 90, 7, 12, 2, (2000, 3000)), Some(vec![true; 2]));
+        assert_eq!(
+            lean.plan(5, 30, 90, 7, 12, 2, (2000, 3000)),
+            Some(vec![true; 2])
+        );
         assert_eq!(lean.ahead(7, Some(&[(13, 14)])), vec![(13, 100, 900)]);
         // Read whole: nothing left of it.
         assert_eq!(lean.plan(32, 30, 90, 7, 10, 8, (100, 900)), None);
@@ -1221,20 +1488,42 @@ mod tests {
     /// than an earlier one does no harm.
     #[test]
     fn no_write_reaches_the_title_late_with_the_fetch_beside_later_flights() {
-        let seeds = [0x9e37_79b9_7f4a_7c15u64, 0x2545_f491_4f6c_dd1d, 0xd1b5_4a32_d192_ed03, 7, 12345];
-        let harmless = Flaws { forgets_what_was_known: true, ..Flaws::default() };
+        let seeds = [
+            0x9e37_79b9_7f4a_7c15u64,
+            0x2545_f491_4f6c_dd1d,
+            0xd1b5_4a32_d192_ed03,
+            7,
+            12345,
+        ];
+        let harmless = Flaws {
+            forgets_what_was_known: true,
+            ..Flaws::default()
+        };
         for deadline in [1u64, 2, 4, 8, 30] {
             for copy_queue in [false, true] {
                 for &seed in &seeds {
                     for flaws in [Flaws::default(), harmless] {
                         let landed = relay_model(seed, deadline, copy_queue, flaws);
-                        assert!(landed.as_ref().is_ok_and(|&n| n > 100), "D {deadline}, copy queue {copy_queue}, seed {seed}: {landed:?}");
+                        assert!(
+                            landed.as_ref().is_ok_and(|&n| n > 100),
+                            "D {deadline}, copy queue {copy_queue}, seed {seed}: {landed:?}"
+                        );
                     }
                 }
             }
         }
-        let wrong = Flaws { cover_behind_its_sends: true, ..Flaws::default() };
-        let caught = seeds.iter().any(|&seed| [1u64, 2, 4, 8].iter().any(|&d| relay_model(seed, d, true, wrong).is_err()));
-        assert!(caught, "the model sees a cover said to run behind its sends");
+        let wrong = Flaws {
+            cover_behind_its_sends: true,
+            ..Flaws::default()
+        };
+        let caught = seeds.iter().any(|&seed| {
+            [1u64, 2, 4, 8]
+                .iter()
+                .any(|&d| relay_model(seed, d, true, wrong).is_err())
+        });
+        assert!(
+            caught,
+            "the model sees a cover said to run behind its sends"
+        );
     }
 }
