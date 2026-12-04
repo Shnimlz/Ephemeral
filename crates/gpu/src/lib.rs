@@ -91,6 +91,7 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
+pub mod texture_trace;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]

@@ -57,16 +57,103 @@ Para comprobar causalidad, el experimento `EPHEMERAL_MESH_SCRATCH_4X=1` aumenta 
 
 **Traza mesh con el tamaño normal.** En `local/runs/20261203-130538-sAvCIW` el contador registró 522.942 grupos recortados en 9.734 registros, sobre muestras que abarcaron 660 cuadros. La mayor muestra individual registró 5.329 grupos. El pase principal registró un scissor de toda la pantalla al comienzo del tramo 3D, con actividad de culling y generación de argumentos. En el cuadro 11404 (+600), el stencil principal tenía 915.358 píxeles en el valor de limpieza y 6.242 marcados con 69. La corrida se terminó al guardar ese punto para probar el tamaño de scratch mayor.
 
+**Control con scratch 4×.** En `local/runs/20261203-131559-5jaX5t`, las muestras con pérdidas registraron 435.564 grupos recortados en 1.417 registros y abarcaron 456 cuadros. Con el tamaño normal hubo unas 14,7 órdenes recortadas por cuadro en las muestras con pérdidas, frente a 3,1 con 4×. Las ventanas y los cuadros difieren entre corridas, así que los totales no miden una recuperación exacta. En +600, el stencil principal marcó 5.123 píxeles en el control y 6.242 con el tamaño normal. La mitad inferior tenía hasta 6 en los tres canales RGB en el 58,63 % y el 53,03 % de los píxeles, respectivamente. Aumentar la capacidad permitió conservar trabajo pero no restauró la imagen de forma consistente. Deja el tamaño original como predeterminado.
+
+El lanzador del control 4× informó `rc=137` a los 536 s. El último muestreo térmico fue a los 523,63 s y registró picos de 81,5 °C de CPU y 45 °C de GPU. El vigilante no dejó su JSON de cierre y los registros disponibles no identifican quién envió la señal. La última contabilidad DXGI marcó 11.185 MB de uso frente a 8.176 MB de presupuesto local. No atribuir el cierre a un OOM ni a temperatura con estos datos. En esa corrida ya no apareció el aviso de UAV para las SRV BC sin dirección.
+
+El recorte mesh es una pérdida 3D confirmada. La siguiente prueba debe medir la salida por registro mesh y su cobertura con un conversor por lotes que conserve los grupos en exceso, y correlacionar esa salida con los pases de profundidad y G-buffer. El barrido de descriptores debe evaluarse por separado con un shader que lea el slot afectado. Para atribuir una textura concreta a DirectStorage falta enlazar la solicitud, las páginas mapeadas y el mip que lee el shader.
+
 La corrida de referencia duró 1.201 s, hasta la parada manual para iniciar los controles. DirectStorage marcó 232.447 solicitudes completadas con código cero, incluidas 210.160 con zlib y 7.805 con BCPack. La traza registra cuándo terminó la solicitud y el códec indicado. El respaldo GPU se verifica con los volcados de cada recurso. El contador de cambios de textura detectados por huella tras la subida llegó al menos a 200. Al final seguían 4.940 texturas en espera y la contabilidad de DXGI marcaba 10.194 MB de uso con 8.176 MB de presupuesto para memoria local.
 
 **Control con barrido de 8 cuadros.** En `local/runs/20261203-125730-nuyY6F`, 19 avisos muestreados registran una vista anterior a dirección cero, un respaldo nuevo ya existente y una recreación a los 8 cuadros. El contador disperso de cambios perdidos llegó a 2.048. Los umbrales de 8 y 120 observan ventanas distintas y sus totales no son directamente comparables. En el cuadro 6483, a 600 cuadros del primer cuadro 3D, el 94,53 % de la mitad inferior tenía los tres canales RGB en 6 o menos y el stencil principal conservaba el valor de limpieza en 912.442 de 921.600 píxeles. Adelantar el barrido recuperó vistas pero no eliminó las superficies oscuras. El control se terminó por señal tras 424 s, con máximas de 84,125 °C en CPU y 45 °C en GPU.
+
+## Referencias AMD para la primera cinemática
+
+La transición tiene dos rutas. Los clips Bink usan planos que rellena la CPU. Ephemeral ya conserva un búfer de subida por lista hasta su fence y la captura del cuadro 512 confirma que los tres planos llegaron a la composición. La primera escena en motor usa texturas paginadas, despachos indirectos y G-buffer. En sus primeras cuatro muestras de la corrida base se omitieron 112–189 indirectos por cuadro mientras se preparaban PSO. Más tarde se midió el recorte mesh aun cuando la telemetría marcaba cero dibujos omitidos. Las dos pérdidas pueden coexistir en la transición.
+
+| Referencia local | Mecanismo relevante para Ephemeral |
+| --- | --- |
+| `jaxe` **`amd`** `0902398` | En `crates/jaxe-gpu/src/draw.rs`, `look_ms` y `frame_ms` estiman a partir de 350 ms cuándo volver a mirar los slots sin páginas. Ephemeral todavía usa `(4000 / took).clamp(16, 256)` con el tiempo entre pasadas, que pueden ejecutarse varias veces por cuadro. A 2 FPS, 256 cuadros son 128 s. Es un límite por cuadros y el mapeo puede despertar el slot antes. En `texture.rs`, `PreludeUpload::finish_refresh` decide si copia después de refrescar el staging en la entrega. Ephemeral ya tiene una ruta dedicada para planos Bink, pero en una textura normal limpia el refresco puede detectar un cambio cuando la lista que la usa ya se grabó sin la copia. |
+| `SlaktarnVI` `1afad58` | `descriptor.rs::wait_for` materializa al crear la vista las texturas pequeñas con solo acceso UAV. El caso documentado es la tabla de páginas del terreno, R16_UINT de 256 × 256 y seis mips, que los shaders leen y escriben por índice. En Ephemeral, `wait_for` materializa tras acumular más de 64 slots o cuando otro uso crea el respaldo. El PSO de `CS_UpdateIndirection` (`15830160012e9dc8`) se creó en vivo. No lo encontramos ejecutado en los cuadros 3D instrumentados, así que esta hipótesis del terreno sigue abierta. |
+| `ReVIctoryRe` `f165475`, `0a8f734` y `Valhalla-xmem` `5698f54` | La arena negra por argumentos mesh `(n,0,0)` se corrigió interpretando solo X. Ephemeral ya lo hace tanto en el clamp individual como en el batched. El recorte posterior por capacidad del fallback mesh sigue siendo independiente. ReVIctory también muestra al instante una textura completa y vigente y da hasta 500 ms para que lleguen sus mips. Valhalla evita que una subida anterior pise un subrecurso escrito por una copia GPU. |
+| `foxhound` `ef0b06b`, `vesper` `eeb066d` y `victory-bogdy` `experiment/amd-preload` `0dc2483` | Foxhound prioriza los PSO productores de la primera escena y limita la espera acumulada. Vesper precalienta los realmente usados y deja la precarga especulativa desactivada. Bogdy registra dos pruebas sin texturas negras con un presupuesto de subida de 16 ms y dos cambios de copia/decodificación activos a la vez. Esas pruebas no aíslan un único arreglo y se hicieron en una RX 9060 XT. |
+
+Jaxe/AMD documenta RX 6000 o superior en Windows, Vesper exige mesh shaders de hardware en RDNA2+ y ReVictory-RDNA3 se dirige a RX 7000. Sus resultados no validan el fallback mesh de la RX 5500M. En los presets de Jaxe revisados se activa un sustituto de luz ambiental. Foxhound también tiene un ajuste experimental para estabilizar ese sustituto. La iluminación se compara después de obtener cobertura en profundidad y G-buffer.
+
+Para aislar la primera cinemática, el primer control es conservar misma caché y captura y cambiar solo el reintento de texturas sin páginas, sin elevar el presupuesto de subidas ni el scratch mesh. Se necesita un slot representativo con el instante de mapeo, el mip subido, el fence y el shader que lo lee para comprobar la mejora. En el control siguiente se mide cuándo se grabó por primera vez el productor compute que el consumidor necesita. El orden de llegada de páginas y el de compilación pueden cambiar entre arranques incluso con las mismas opciones.
+
+## Cruce de textura, profundidad y G-buffer fuera del juego
+
+La copia de diagnóstico en `local/texture-sandbox.C5dfK8/` usa los volcados de `20261203-123102-ytU1ye`, tomados con RX 5500M, Wine y VKD3D-Proton. Contiene el mip 0 BC7, su previsualización, las ocho operaciones consumidoras por cuadro y una superposición de los PNG de profundidad y G-buffer. La comparación se hizo sobre las capturas existentes.
+
+| Cuadro | Profundidad principal con RGB distinto de cero | G-buffer con RGB distinto de cero | Píxeles compartidos |
+| --- | ---: | ---: | ---: |
+| 3005 | 11.245 | 11.245 | 11.245 |
+| 3055 | 1.609 | 1.609 | 1.609 |
+| 3095 | 1.598 | 1.598 | 1.598 |
+| 3215 | 7.635 | 7.635 | 7.635 |
+| 3575 | 8.091 | 411 | 411 |
+
+El recurso BC7 `0xb0d3219040` contiene exactamente los mismos 1.048.576 bytes en los cinco cuadros. Los 65.536 bloques tienen prefijo de modo definido. En el cuadro 3055, la operación 664 declara ese recurso en `s0+224`, la profundidad principal `0xb0dd611aa0` en `s1+16` y el UAV de G-buffer `0xb1903b1510` en `s1+96`. La coincidencia espacial muestra la silueta parcial del personaje. En el cuadro 3575, los 7.680 píxeles exclusivos de profundidad forman una franja uniforme de 12 filas en el borde inferior de la captura. El stencil del mismo recurso solo registra 1.634 píxeles marcados con 69 a resolución completa. Los cuadros 3215 y 3575 tienen cero operaciones `DROPPED being made` en la traza capturada.
+
+Los conteos de la tabla corresponden a los PNG de 640 × 360 al final del cuadro. La evidencia permite seguir el recurso hasta el pase y localizar la cobertura visible. La correspondencia con triángulos concretos requiere los argumentos indirectos que escribió la GPU y las salidas de vértices e índices del mesh. Para comprobar si ese consumidor usa los bytes correctos, el control es sustituir solo `s0+224` por un patrón BC7 compatible, conservar la profundidad y leer el UAV inmediatamente después de la operación 664. El mip 0 volcado comprueba presencia y estabilidad al final de cuadro. El contenido esperado, el mip que se muestreó y las escrituras de esa operación siguen por verificar.
+
+El PNG del recurso D24 `0xb1905414f0` sale negro en el cuadro 3055 aunque el histograma crudo distingue 6.519 texels a 1.536 y 915.081 a 16.777.215. El capturador entrega el formato 39 del footprint a `to_rgba`, que interpreta esas palabras como flotantes. Para ese recurso se debe usar el histograma de 24 bits hasta corregir la visualización.
+
+### Trazar la formación de la textura por páginas
+
+Compila Ephemeral para Windows x64 con diagnósticos y usa ese ejecutable en la sesión. En Linux, el lanzador del relevo activa el TSV con `PLAY_TRACE=1`.
+
+```bash
+EPHEMERAL_TEXTURE_TRACE=0x644e60000+0x200000 \
+  EPHEMERAL_LOG=warn,ephemeral_gpu::host=info,ephemeral_texture_trace=info,ephemeral_gpu::capture=info \
+  EPHEMERAL_DUMP_TARGETS=1 PLAY_TRACE=1 PLAY_TIMEOUT=5m \
+  python3 local/thermal-rerun.py
+```
+
+El valor es `dirección+longitud`, ambas en hexadecimal. La dirección del ejemplo viene del cuadro 3055 y puede cambiar al reiniciar. La traza sigue páginas XMem de 64 KiB. El bloque BC7 de 4 × 4 texels es la unidad de compresión dentro del mip.
+
+| Registro | Campos después de la letra |
+| --- | --- |
+| `F` | Identidad del archivo y ruta solicitada |
+| `R` | Cola, secuencia, archivo o fuente en memoria, offset, bytes de entrada, bytes solicitados, opciones, tiempos de solicitud y resultado |
+| `D` | Cola, secuencia, tiempo, etapa terminada y bytes. `raw_read` indica una lectura directa al destino. |
+| `W` | Cola, secuencia, tiempo, destino virtual hexadecimal o cero, desplazamiento en la primera página, bytes escritos, números de página solicitados e identificadores de respaldo en decimal |
+| `V` | Tiempo, dirección virtual hexadecimal, bytes, identificador del primer respaldo en decimal y resultado del mapeo. En mapeos consecutivos el identificador avanza de 16 en 16. |
+
+Para seguir un bloque, toma su identificador de respaldo del registro `V` y busca un `W` que escribiera en él dentro del intervalo de bytes marcado. Une `W`, `D` y `R` por cola y secuencia. Compara las marcas de tiempo, porque la escritura puede preceder al mapeo y una página puede recibir varias escrituras. Se registran las escrituras a páginas físicas aunque aún carezcan de alias dentro del rango seleccionado. Para destinos virtuales directos, `W` registra la dirección si intersecta el intervalo pedido.
+
+En `runtime.log`, `ephemeral_texture_trace` indica la entrada al staging, la copia por mip grabada y la preparación de la SRV, con tiempo en milisegundos desde el epoch. El respaldo y la dirección enlazan esos eventos con el shader de `frame-*-ops.txt`. Para comprobar disponibilidad en GPU, cruza el respaldo con el volcado del cuadro seleccionado con `EPHEMERAL_CAPTURE_FRAMES`. En una textura BC, ese volcado conserva los bloques del nivel 0 del respaldo. El offset de layout es un campo del mip y los mips de la cola pueden compartir regiones. El registro de una copia por sí solo indica que se grabó en la lista.
+
+**Prueba del 3 de diciembre.** La corrida `local/runs/20261203-202449-IBSN9x` usó la base `a357637` con la instrumentación local, RX 5500M, Wine 11.22 y VKD3D-Proton `020fc9441762f67+`. En el primer tramo 3D hubo muestras de 1,3–4,4 FPS y 2.877–4.088 dibujos por fotograma. El cuadro 3748 muestra iluminación y una silueta parcial con el suelo oscuro. El mip 0 del respaldo `0xdb4629b8f0` se leyó de la GPU en los cuadros 3590, 3594, 3618 y 3668, con los mismos bytes que en el cuadro 3055 del diagnóstico anterior. El shader `54bcc8478432ba15` volvió a declarar la vista `s0+224`. El intervalo vigilado mostró 32 páginas mapeadas. Los registros de escritura física de DirectStorage de la corrida no coinciden con esos respaldos, por lo que queda pendiente identificar quién llenó esa textura en CPU. La corrida terminó por tiempo a los 235 s.
+
+En la prueba sintética `physical_page_destinations` bajo Wine, `V` y `W` coincidieron en dos respaldos consecutivos. Una solicitud escribió 100 bytes desde el desplazamiento 65.496, 40 bytes en la primera página y 60 en la segunda. La prueba también leyó los 100 bytes desde el alias virtual.
+
+## Medir el arranque y probar contenedores locales
+
+Para medir el tiempo real de carga, registra desde el inicio de la corrida hasta `the first frame of 500 draws or more` con `PLAY_TRACE=1`. Ese marcador identifica la entrada al tramo 3D. La captura de ese tramo sirve para comprobar la escena por separado. En el control de tres workers, la pantalla seguía en carga al llegar al límite de 201 s. `levels.rpf`, alojado en un disco mecánico, concentró 14.356 solicitudes de DirectStorage por unos 419 MB de entrada y 11.670 offsets distintos. La mediana de espera entre envío e inicio de la solicitud fue de 3,08 s. Quedaban 644 pipelines pendientes en la última muestra.
+
+En la RX 5500M, seis workers alcanzaron el marcador 3D a los **118 s** y el cuadro 3350 mostró iluminación y geometría parcial. Las dos sesiones partieron de copias de la misma caché de pipelines y usaron el mismo overlay, Wine 11.22 y VKD3D-Proton `020fc9441762f67+`, con base `a357637` e instrumentación local. La caché de archivos del sistema pudo favorecer la segunda corrida. Los logs están en `local/runs/20261203-203337-sLsQGN` (tres workers) y `local/runs/20261203-203703-LhJvKt` (seis). El perfil de seis workers alcanzó 84,5 °C de CPU y 45 °C de GPU.
+
+El [reempacador local](../local/startup-ab.5w22XB/repack-zlib.py) generó tres RDS5/TTPF desde los archivos originales de la instalación. Conserva ETPF, los identificadores y rangos virtuales, y pasa a bruto los bloques zlib. Verificó cada bloque reabriendo el resultado y comparándolo con los bytes originales ya decodificados. Las cargas BCPack conservan sus bytes y siguen usando el decodificador de Ephemeral. La variante ocupa unos 901 MB en conjunto, frente a unos 277 MB de los tres originales. Se monta con `EPHEMERAL_TTPF_OVERLAY` en una sesión local y los originales se abren en solo lectura.
+
+Con el overlay propio y seis workers, `local/runs/20261203-204129-H3f5Xj` alcanzó el primer tramo 3D a los **105 s**. Las primeras muestras fueron de 3,3–3,4 FPS y 1.318–4.894 dibujos por fotograma. El cuadro 2612 muestra iluminación y geometría parcial con la superficie inferior oscura. La traza confirmó lecturas en bruto y BCPack de los archivos montados, incluidas 128 solicitudes BCPack del TTPF de gráficos que terminaron con código cero. La corrida acabó por tiempo a los 201 s, con picos de 84,25 °C de CPU y 45 °C de GPU. El control con el overlay de Gaby llegó a los 118 s. La caché de archivos del sistema ya tenía datos de las corridas anteriores, así que los 13 s de diferencia quedan como observación.
+
+```bash
+EPHEMERAL_SESSION="$PWD/local/startup-ab.5w22XB/own" \
+  EPHEMERAL_TTPF_OVERLAY="$PWD/local/startup-ab.5w22XB/overlay-ephemeral" \
+  EPHEMERAL_PIPELINE_WORKERS=6 PLAY_TRACE=1 PLAY_TIMEOUT=200s \
+  python3 local/thermal-rerun.py
+```
+
+La precarga experimental de `levels.rpf` leyó 888 MB de rangos ordenados en 19 s. La corrida posterior fue interrumpida antes del marcador 3D, por lo que queda pendiente medir su efecto en el tiempo total.
 
 ## Reproducir en la máquina de prueba
 
 Desde la raíz, con la sesión existente en `local/amd-ge-live` y el vigilante local disponible:
 
 ```bash
-EPHEMERAL_PIPELINE_WORKERS=3 PLAY_TIMEOUT=5m python3 local/thermal-rerun.py
+EPHEMERAL_PIPELINE_WORKERS=6 PLAY_TIMEOUT=5m python3 local/thermal-rerun.py
 ```
 
 Para repetir el diagnóstico con trazas de DirectStorage y capturas más frecuentes:

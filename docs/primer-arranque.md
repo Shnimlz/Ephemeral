@@ -75,7 +75,7 @@ args=(
   --setenv EPHEMERAL_DATA_DIR Z:/tmp/session/data
   --setenv EPHEMERAL_DISPLAY_MODE 1280x720
   --setenv EPHEMERAL_FPS 1 --setenv EPHEMERAL_UNLIMITED_FPS 0
-  --setenv EPHEMERAL_PIPELINE_WORKERS 3 --setenv EPHEMERAL_PIPELINE_COMPUTE_WAIT 0
+  --setenv EPHEMERAL_PIPELINE_COMPUTE_WAIT 0
   --setenv EPHEMERAL_LOG warn,ephemeral_gpu::host=info,ephemeral_gpu::capture=info
   --setenv EPHEMERAL_CAPTURE Z:/tmp/output/frames
 )

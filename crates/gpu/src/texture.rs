@@ -20,6 +20,8 @@ pub(crate) mod ahead;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
+#[cfg(feature = "diagnostics")]
+use windows::core::Interface;
 
 use crate::host::{HostList, host};
 use crate::object::This;
@@ -926,10 +928,30 @@ fn record_upload(
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
+    #[cfg(feature = "diagnostics")]
+    let traced = crate::texture_trace::overlaps(staging.memory as u64, staging.read as u64);
     for (i, footprint) in staging.footprints.iter().enumerate() {
         #[cfg(feature = "diagnostics")]
         {
             let f = footprint.Footprint;
+            if traced {
+                let (mip, slice) = staging.part(i);
+                tracing::info!(
+                    target: "ephemeral_texture_trace",
+                    ms = crate::texture_trace::now_ms(),
+                    frame = crate::frame::current(),
+                    at = ?staging.memory,
+                    ?resource,
+                    list = ?list.list.as_raw(),
+                    mip,
+                    slice,
+                    mip_layout_offset = ?staging.layout.mips.get(mip as usize).map(|mip| mip.offset),
+                    staging_offset = base + footprint.Offset,
+                    row_pitch = f.RowPitch,
+                    rows = staging.rows[i],
+                    "texture upload recorded"
+                );
+            }
             // SAFETY: live resources.
             let (gpu, d) = unsafe { (source.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
@@ -1519,6 +1541,20 @@ impl Staging {
         } else {
             u32::MAX
         };
+        #[cfg(feature = "diagnostics")]
+        if crate::texture_trace::overlaps(self.memory as u64, tiled.len() as u64) {
+            tracing::info!(
+                target: "ephemeral_texture_trace",
+                ms = crate::texture_trace::now_ms(),
+                frame = crate::frame::current(),
+                at = ?self.memory,
+                bytes = tiled.len(),
+                first_mip = self.first,
+                held_mips = format_args!("{held:#x}"),
+                layout = ?self.layout.desc,
+                "texture staging input"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(

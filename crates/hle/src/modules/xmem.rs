@@ -404,6 +404,7 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 const PAGE: usize = 64 << 10;
 
 struct Section {
+    first_page: usize,
     handle: HANDLE,
     pages: usize,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
@@ -519,6 +520,12 @@ impl Drop for Section {
 struct Slice {
     section: Arc<Section>,
     index: usize,
+}
+
+impl Slice {
+    fn backing_id(&self) -> usize {
+        self.section.first_page + self.index * FRAMES
+    }
 }
 
 #[derive(Default)]
@@ -650,6 +657,16 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Backing page identities in request order. The renderer port can move a
+/// fresh page number to a different slice before it is mapped or written.
+pub(super) fn trace_backings(pages: &[usize]) -> Vec<usize> {
+    let table = page_table();
+    pages
+        .iter()
+        .map(|number| table.pages.get(number).map_or(0, Slice::backing_id))
+        .collect()
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -697,15 +714,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     ephemeral_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    let mut table = page_table_mut();
+    let first = table.next_page;
+    table.next_page += n * FRAMES;
     let section = Arc::new(Section {
+        first_page: first,
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
-    let mut table = page_table_mut();
-    let first = table.next_page;
-    table.next_page += n * FRAMES;
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
@@ -1594,6 +1612,18 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     let done = pool::all(ops);
     let mut ok = true;
     for (op, done) in done {
+        super::dstorage::stream_log::mapping(
+            op.at,
+            PAGE,
+            op.slice.as_ref().map_or(0, Slice::backing_id),
+            if !done {
+                "failed"
+            } else if op.slice.is_some() {
+                "mapped"
+            } else {
+                "unmapped"
+            },
+        );
         match op.slice {
             Some(slice) if done => {
                 // As in `map`.
@@ -1736,8 +1766,10 @@ mod pool {
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
     if !show(base, len, &slice, own) {
+        super::dstorage::stream_log::mapping(base, len, slice.backing_id(), "failed");
         return false;
     }
+    super::dstorage::stream_log::mapping(base, len, slice.backing_id(), "mapped");
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
@@ -1906,6 +1938,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        super::dstorage::stream_log::mapping(
+            at,
+            size,
+            0,
+            if gone != 0 { "unmapped" } else { "failed" },
+        );
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }

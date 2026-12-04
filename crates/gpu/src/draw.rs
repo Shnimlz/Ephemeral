@@ -5348,6 +5348,36 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         _ => None,
     };
     let placed = crate::descriptor::host::placed_texture(view);
+    #[cfg(feature = "diagnostics")]
+    if kind == ResourceType::Srv
+        && let (Some(at), View::Placed(false, resource, desc)) = (placed_at, view)
+        && let Some(range) = crate::texture_trace::range()
+        && at < range.end
+        && (range.contains(&at)
+            || crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc))
+                .is_some_and(|len| crate::texture_trace::overlaps(at, len)))
+    {
+        let (resource, first_mip) = match placed.as_ref() {
+            Some(View::Shader(resource, desc)) => (
+                *resource,
+                desc.as_ref().map(|desc| crate::resource::first_mip(desc)),
+            ),
+            _ => (0, None),
+        };
+        tracing::info!(
+            target: "ephemeral_texture_trace",
+            ms = crate::texture_trace::now_ms(),
+            frame = crate::frame::current(),
+            at = format_args!("{at:#x}"),
+            resource = format_args!("{resource:#x}"),
+            list = ?list.list.as_raw(),
+            ?first_mip,
+            "texture SRV prepared"
+        );
+        if resource != 0 {
+            crate::capture::note_target(resource as This);
+        }
+    }
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.

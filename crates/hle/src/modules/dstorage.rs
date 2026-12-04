@@ -711,9 +711,7 @@ pub(crate) mod stream_log {
                     if let Some(costs) = super::super::xmem::map_costs() {
                         line(format_args!("M\t{}\t{costs}", now()));
                     }
-                    if let Some(log) = log() {
-                        let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
-                    }
+                    flush();
                 }
             });
             Some(Mutex::new(std::io::BufWriter::with_capacity(1 << 20, file)))
@@ -726,16 +724,17 @@ pub(crate) mod stream_log {
         *ON.get_or_init(|| std::env::var_os("EPHEMERAL_DSTORAGE_LOG").is_some())
     }
 
-    /// Milliseconds since the Unix epoch.
-    pub(super) fn now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_millis() as u64)
-    }
+    pub(super) use ephemeral_gpu::texture_trace::now_ms as now;
 
     pub(super) fn line(text: std::fmt::Arguments) {
         if let Some(log) = log() {
             let _ = writeln!(log.lock().unwrap_or_else(|e| e.into_inner()), "{text}");
+        }
+    }
+
+    pub(super) fn flush() {
+        if let Some(log) = log() {
+            let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
         }
     }
 
@@ -761,7 +760,45 @@ pub(crate) mod stream_log {
             result.err().unwrap_or(0)
         ));
     }
+
+    pub(super) fn stage(trace: RequestTrace, stage: &str, bytes: usize) {
+        if let Some((lane, seq)) = trace {
+            let time = now();
+            line(format_args!("D\t{lane}\t{seq}\t{time}\t{stage}\t{bytes}"));
+        }
+    }
+
+    pub(super) fn write(
+        trace: RequestTrace,
+        at: usize,
+        offset: usize,
+        bytes: usize,
+        pages: &[usize],
+    ) {
+        if let Some((lane, seq)) = trace
+            && bytes != 0
+        {
+            let time = now();
+            let backings = if pages.is_empty() {
+                Vec::new()
+            } else {
+                super::super::xmem::trace_backings(pages)
+            };
+            line(format_args!(
+                "W\t{lane}\t{seq}\t{time}\t{at:x}\t{offset}\t{bytes}\t{pages:?}\t{backings:?}"
+            ));
+        }
+    }
+
+    pub(in super::super) fn mapping(at: usize, len: usize, first: usize, state: &str) {
+        if on() && ephemeral_gpu::texture_trace::overlaps(at as u64, len as u64) {
+            let time = now();
+            line(format_args!("V\t{time}\t{at:x}\t{len}\t{first}\t{state}"));
+        }
+    }
 }
+
+type RequestTrace = Option<(u64, u64)>;
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
@@ -775,7 +812,17 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = ephemeral_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let trace = (stream_log::on()
+            && if job.request.options & PAGE_DESTINATION != 0 {
+                ephemeral_gpu::texture_trace::range().is_some()
+            } else {
+                ephemeral_gpu::texture_trace::overlaps(
+                    job.request.destination as u64,
+                    u64::from(job.request.destination_size),
+                )
+            })
+        .then_some((job.lane, job.seq));
+        let result = execute(&job.request, trace);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1365,7 +1412,7 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(request: &Request, trace: RequestTrace) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1394,25 +1441,37 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, trace, |out| {
+            read_into(request, out)?;
+            stream_log::stage(trace, "raw_read", size);
+            Ok(size)
+        })
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    stream_log::stage(trace, "source_read", source.len());
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        stream_log::stage(trace, "zlib", n);
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, trace, |out| {
+        let (stage, written) = match tables {
+            Some(tables) => {
+                bcpack::decode(bc, &source, out, tables)
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+                ("bcpack", out.len())
+            }
+            None => ("zlib", inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?),
+        };
+        stream_log::stage(trace, stage, written);
+        Ok(written)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1624,6 +1683,7 @@ fn close_again(regions: &[(usize, usize, u32)]) {
 fn into_destination(
     request: &Request,
     len: usize,
+    trace: RequestTrace,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
@@ -1638,9 +1698,12 @@ fn into_destination(
         // pages the title made read-only (no guard of ours) are opened for
         // the write and closed again (a fault here, run of 25/11).
         let closed = open_read_only(request.destination as usize, len);
-        let filled = fill(out).map(drop);
+        let filled = fill(out);
         close_again(&closed);
         drop(writing);
+        if let Ok(bytes) = filled {
+            stream_log::write(trace, request.destination as usize, 0, bytes, &[]);
+        }
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
@@ -1648,7 +1711,7 @@ fn into_destination(
         } else {
             ephemeral_gpu::title_memory_written(request.destination as usize, len, false);
         }
-        return filled;
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -1658,7 +1721,7 @@ fn into_destination(
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        into_pages(&pages, offset, len, trace, &mut fill)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1681,14 +1744,18 @@ fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
+    trace: RequestTrace,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes());
+        if let Ok(bytes) = filled {
+            stream_log::write(trace, 0, offset, bytes, pages);
+        }
         super::xmem::pages_written(pages, offset, len);
-        return filled;
+        return filled.map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1708,6 +1775,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        stream_log::write(trace, 0, offset, n, pages);
         super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
@@ -2145,7 +2213,7 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(&r, len, None, |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2185,7 +2253,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, None), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2504,6 +2572,21 @@ mod tests {
         // SAFETY: both pages are mapped read-write.
         let seen = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>().add(PAGE - 40), 100) };
         assert_eq!(seen, plain);
+        if stream_log::on()
+            && ephemeral_gpu::texture_trace::overlaps(mapped as u64, (2 * PAGE) as u64)
+        {
+            stream_log::flush();
+            let path = std::env::var_os("EPHEMERAL_DSTORAGE_LOG").unwrap();
+            let log = std::fs::read_to_string(path).unwrap();
+            let mapping = format!("\t{:x}\t{}\t{}\tmapped", mapped as usize, 2 * PAGE, pages[0]);
+            assert!(log.lines().any(|row| {
+                row.starts_with("V\t") && row.ends_with(&mapping)
+            }));
+            let write = format!("\t0\t{}\t100\t{pages:?}\t{pages:?}", PAGE - 40);
+            assert!(log.lines().any(|row| {
+                row.starts_with("W\t") && row.ends_with(&write)
+            }));
+        }
     }
     #[test]
     fn zlib_into_pages_in_place_and_across_allocations() {
