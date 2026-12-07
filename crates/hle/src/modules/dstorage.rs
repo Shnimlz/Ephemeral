@@ -566,6 +566,16 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
+/// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -577,6 +587,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -641,6 +653,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    blocked: None,
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -844,6 +857,14 @@ type RequestTrace = Option<(u64, u64)>;
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    #[cfg(windows)]
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below render threads.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -923,21 +944,72 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, _)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
         }
-        lane.reads.pop_front();
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging = self.staging;
+        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let (_, winner_id, winner_seq, winner_staging) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let &(seq, Read { request, .. }) = l.reads.front()?;
+                Some((key(l, seq), id, seq, staging_bytes(&request)))
+            })
+            .min_by_key(|&(k, _, _, _)| k)?;
+
+        let id = if fits(winner_staging) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner_id
+        } else {
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            }
+            let Some(bypass_id) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let &(seq, Read { request, .. }) = l.reads.front()?;
+                    fits(staging_bytes(&request)).then_some((key(l, seq), id))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, id)| id)
+            else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
+            bypass_id
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
+        let (seq, Read { request, note }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -2527,6 +2599,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -2896,5 +2969,86 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn hol_staging_allows_bounded_bypass_then_waits_for_drain() {
+        let req_big = request(
+            ZLIB,
+            std::ptr::null_mut(),
+            24 << 20,
+            std::ptr::null(),
+            0,
+            24 << 20,
+        );
+        let req_small = request(
+            ZLIB,
+            std::ptr::null_mut(),
+            4 << 20,
+            std::ptr::null(),
+            0,
+            4 << 20,
+        );
+
+        let lane_big = Lane {
+            class: 0,
+            capacity: 16,
+            clock: 0,
+            unsubmitted: Vec::new(),
+            reads: VecDeque::from([(
+                1,
+                Read {
+                    request: req_big,
+                    note: Note::default(),
+                },
+            )]),
+            statuses: VecDeque::new(),
+            running: BTreeSet::new(),
+            failures: BTreeMap::new(),
+            closed: false,
+        };
+        let lane_small = Lane {
+            class: 0,
+            capacity: 16,
+            clock: 1,
+            unsubmitted: Vec::new(),
+            reads: (2..8)
+                .map(|seq| {
+                    (
+                        seq,
+                        Read {
+                            request: req_small,
+                            note: Note::default(),
+                        },
+                    )
+                })
+                .collect(),
+            statuses: VecDeque::new(),
+            running: BTreeSet::new(),
+            failures: BTreeMap::new(),
+            closed: false,
+        };
+        let mut lanes = lanes(STAGING);
+        lanes.lanes.insert(1, lane_big);
+        lanes.lanes.insert(2, lane_small);
+        lanes.next_id = 3;
+        lanes.next_seq = 8;
+        lanes.staged = 16 << 20; // 16 MiB in flight; 24 MiB big request won't fit in 32 MiB.
+
+        // Up to MAX_HOL_BYPASS (4) smaller requests may bypass the blocked leader.
+        for expected_seq in 2..=5 {
+            let job = lanes.start().expect("small request should bypass");
+            assert_eq!(job.seq, expected_seq);
+            lanes.staged -= job.staging; // keep 16 MiB held so 24 MiB stays blocked
+        }
+        // 5th bypass is paused until staging drains for the blocked leader.
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        // Once in-flight staging drains to 0, the blocked leader starts.
+        lanes.staged = 0;
+        let leader = lanes.start().expect("blocked leader should start");
+        assert_eq!(leader.seq, 1);
+        assert!(lanes.blocked.is_none());
     }
 }

@@ -504,6 +504,27 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
+        // On AMD (`super::lower::heap_first_lane`): an index without the
+        // non-uniform mark is read as one value for the wave first, ahead of
+        // the clamps below, so the driver makes the handle from a scalar.
+        let index = if super::lower::heap_first_lane()
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_local_waves()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(
+                block,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                i32t,
+                118,
+                &[index],
+            )
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded {

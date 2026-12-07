@@ -1312,6 +1312,7 @@ fn create() -> windows::core::Result<Host> {
             ephemeral_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
+            ephemeral_shader::emit::set_host_amd(amd);
             ephemeral_shader::emit::set_host_rdna(
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );

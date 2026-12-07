@@ -123,8 +123,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    host_barycentrics, host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna,
-    with_pixel_mask,
+    heap_first_lane, host_barycentrics, host_settings, set_host_amd, set_host_barycentrics,
+    set_host_max_wave, set_host_rdna, with_pixel_mask,
 };
 pub use rect::{barycentric_gs, needs_barycentric_gs, rect_list_gs};
 pub use sampler::StaticSampler;
@@ -394,6 +394,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(u8::from(lower::heap_first_lane()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());

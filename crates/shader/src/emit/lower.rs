@@ -1421,11 +1421,38 @@ pub fn host_barycentrics() -> bool {
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
 pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator whether the host GPU is an AMD card (`0x1002`).
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a heap index not marked non-uniform is read as one value for the
+/// wave (`WaveReadLaneFirst`) before its handle is made (`larp-amd` `96aa344`):
+/// on by default on AMD hosts, overridable with `EPHEMERAL_HEAP_FIRST_LANE=0|1`.
+pub fn heap_first_lane() -> bool {
+    match std::env::var("EPHEMERAL_HEAP_FIRST_LANE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Whether the program is being lowered with per-half-wave local waves,
+/// where a wave operation inside a lane branch is not expected.
+pub(super) fn in_local_waves() -> bool {
+    LOCAL_WAVES.get()
 }
 
 #[cfg(test)]
