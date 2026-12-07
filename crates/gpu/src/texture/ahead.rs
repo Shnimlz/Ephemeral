@@ -340,9 +340,19 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        {
+            let staging = &job.staging;
+            let _last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            // If a draw list kept and refreshed this staging buffer (`once` cleared
+            // before its refresh under this lock), marking it clean now would drop the
+            // newer contents. Ported from SlaktarnVI `765eb53` / Darner `cc3a00d150`.
+            if staging.once.load(Relaxed) {
+                staging.uploaded.store(true, Relaxed);
+                staging.dirty.store(false, Relaxed);
+                drop(_last);
+                staging.note_held();
+            }
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }

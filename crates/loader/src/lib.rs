@@ -34,6 +34,7 @@ pub mod prepare;
 mod profile;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
+pub mod range_allocator;
 pub mod resolve;
 #[cfg(windows)]
 mod stacks;
