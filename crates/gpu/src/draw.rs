@@ -57,6 +57,24 @@ const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
 
+/// Use the RX 580 single-slot budget for the two outputs together. Reserve
+/// space for the alignment of the index UAV placed after the vertices.
+fn mesh_groups_in_slot(vertex_bytes: u64, index_bytes: u64) -> u32 {
+    let bytes_per_group = vertex_bytes + index_bytes;
+    if bytes_per_group == 0 {
+        return 0;
+    }
+    ((crate::host::SHARED_MESH_BYTES - 255) / bytes_per_group).min(65_535) as u32
+}
+
+fn shared_mesh_geometry_ring() -> Option<&'static [ID3D12Resource; 4]> {
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SHARED.get_or_init(|| std::env::var_os("EPHEMERAL_MESH_SHARED").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    crate::host::host()?.shared_mesh_geometry_ring()
+}
+
 thread_local! {
     /// While a draw is prepared (`State::bind`, then its targets' states):
     /// the depth target the draw only tests (0: none, or one it writes),
@@ -161,6 +179,16 @@ fn bake_settle() -> bool {
 /// the host writes, whose slots were made; sources whose memory is not
 /// mapped; host copies that held other bytes; those that could not be made.
 const BAKE_SOURCE_COUNTS: usize = 9;
+
+fn bake_sources_ready(n: [u64; BAKE_SOURCE_COUNTS]) -> bool {
+    n[1] != 0 && n[8] == 0 && n[1] == n[2] + n[3] + n[4] + n[5] + n[7]
+}
+
+fn bake_sources_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("EPHEMERAL_BAKE_SOURCES_ONLY"))
+}
+
 static BAKE_SOURCES: [AtomicU64; BAKE_SOURCE_COUNTS] =
     [const { AtomicU64::new(0) }; BAKE_SOURCE_COUNTS];
 
@@ -657,6 +685,8 @@ pub(crate) struct State {
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     mesh_at: [u64; 2],
+    mesh_group_base: u32,
+    mesh_ring: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
@@ -1819,6 +1849,9 @@ impl State {
         if kind == ephemeral_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == ephemeral_shader::emit::USER_MESH_GROUP_BASE {
+            return self.mesh_group_base;
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2760,12 +2793,12 @@ impl State {
     /// shortcut: with levels on demand (`crate::tiles`) a full card still
     /// gives an upload's levels no tiles; ask for them here if that is ever
     /// on by default.
-    fn bring_bake_sources(&self, list: &HostList, p: &HostPipeline) {
+    fn bring_bake_sources(&self, list: &HostList, p: &HostPipeline) -> bool {
         let Some(heap) = self.view_heap() else {
-            return;
+            return false;
         };
         let Some(host) = heap.host() else {
-            return;
+            return false;
         };
         if bake_settle() {
             crate::host::settle_for_fence();
@@ -2775,13 +2808,13 @@ impl State {
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
         for index in self.bake_sources(p, heap) {
+            n[1] += 1;
             let Some(handle) = heap.handle(index) else {
                 continue;
             };
             let Some(view) = crate::descriptor::view(handle) else {
                 continue;
             };
-            n[1] += 1;
             let mut first = 0;
             if let View::Placed(false, words, desc) = &view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -2839,6 +2872,9 @@ impl State {
                 } else {
                     n[5] += 1;
                     host.texture_slot_remake(index, handle);
+                    if !host.texture_slot_made_from(index, handle) {
+                        n[8] += 1;
+                    }
                 }
                 continue;
             }
@@ -2880,9 +2916,13 @@ impl State {
             }
             if !shown {
                 host.texture_slot_remake(index, handle);
+                if !host.texture_slot_shows(index, handle, texture) {
+                    n[8] += 1;
+                }
             }
         }
         note_bake_sources(n);
+        bake_sources_ready(n)
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -2892,15 +2932,19 @@ impl State {
     /// of its own before every draw whose pixel shader is one of the
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them. A bake's
-    /// own sources follow, whatever the pass did or left.
+    /// own sources are prepared first. A complete set can skip the broad pass.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0 && !bake_sources_on()) {
             return;
         }
         let bake = p.stages.iter().any(|s| bake_shader(&s.shader));
+        let prepare_sources = bake && bake_sources_on();
+        if prepare_sources && bake_sources_only() && self.bring_bake_sources(list, p) {
+            return;
+        }
         self.early_pass(list, bake && bake_ms > 0);
-        if bake && bake_sources_on() {
+        if prepare_sources {
             self.bring_bake_sources(list, p);
         }
     }
@@ -3185,12 +3229,23 @@ impl State {
         // half a frame per second, while the title streams by the clock.
         // (About a second before the runtime told of the memory it maps:
         // the looks are now only for what that does not tell.)
+        // Estimate frame duration once per frame (not per pass, since multiple
+        // passes can run in a single frame) and cap the retry window to ~1 s
+        // (between 4 and 32 frames) so unmapped texture slots wake up promptly.
+        static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static PASSED: AtomicU64 = AtomicU64::new(0);
-        let now = crate::host::now_ms();
-        let took = now
-            .saturating_sub(PASSED.swap(now, Ordering::Relaxed))
-            .max(1);
-        let most = (4000 / took).clamp(16, 256);
+        static FRAME_MS: AtomicU64 = AtomicU64::new(33);
+        let took = if LAST_FRAME.swap(frame, Ordering::Relaxed) != frame {
+            let now = crate::host::now_ms();
+            let ms = now
+                .saturating_sub(PASSED.swap(now, Ordering::Relaxed))
+                .max(1);
+            FRAME_MS.store(ms, Ordering::Relaxed);
+            ms
+        } else {
+            FRAME_MS.load(Ordering::Relaxed)
+        };
+        let most = (1000 / took).clamp(4, 32);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
             kind: ResourceType::Srv,
@@ -4273,13 +4328,6 @@ impl State {
         list.mesh_scratch(false, size)
     }
 
-    fn mesh_bind_compute(&mut self, list: &HostList, compute: &HostPipeline) -> bool {
-        let saved = std::mem::replace(&mut self.compute, self.graphics.clone());
-        let bound = self.bind(list, compute, true);
-        self.compute = saved;
-        bound
-    }
-
     fn mesh_as_compute(&mut self, list: &HostList, p: &HostPipeline, groups: u32) -> bool {
         let Some((compute, layout)) = &p.mesh_compute else {
             return false;
@@ -4287,30 +4335,58 @@ impl State {
         if groups == 0 || groups > 65_535 {
             return false;
         }
-        let Some(scratch) = Self::mesh_scratch(list, *layout, groups) else {
-            return false;
+        let vertex_stride = u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4;
+        let index_stride = u64::from(layout.max_primitives) * 12;
+        let shared = shared_mesh_geometry_ring();
+        let capacity = if shared.is_some() {
+            mesh_groups_in_slot(vertex_stride, index_stride).min(groups)
+        } else {
+            groups
         };
-        let vertex_bytes = (u64::from(groups)
-            * u64::from(layout.max_vertices)
-            * u64::from(layout.vertex_dwords)
-            * 4)
-        .next_multiple_of(256);
-        // SAFETY: the buffer is live and kept by the list.
+        if capacity == 0 {
+            return false;
+        }
+        let ring_slot = shared.map(|_| {
+            let slot = (self.mesh_ring & 3) as u8;
+            self.mesh_ring = self.mesh_ring.wrapping_add(1);
+            slot
+        });
+        let scratch = match (shared, ring_slot) {
+            (Some(ring), Some(slot)) => ring[usize::from(slot)].clone(),
+            _ => {
+                let Some(buffer) = Self::mesh_scratch(list, *layout, capacity) else {
+                    return false;
+                };
+                buffer
+            }
+        };
+        let vertex_bytes = (u64::from(capacity) * vertex_stride).next_multiple_of(256);
+        // SAFETY: the host or the list holds the buffer through execution.
         let base = unsafe { scratch.GetGPUVirtualAddress() };
         self.mesh_at = [base, base + vertex_bytes];
-        let bound = self.with_mesh_output(
-            list,
-            p,
-            compute,
-            |l| {
-                // SAFETY: an open list with the compute and graphics halves bound in turn.
-                unsafe { l.Dispatch(groups, 1, 1) };
-            },
-            |l| {
-                // SAFETY: the generated vertex shader reads the compute output.
-                unsafe { l.DrawInstanced(groups * layout.max_primitives * 3, 1, 0, 0) };
-            },
-        );
+        let mut bound = true;
+        for base_group in (0..groups).step_by(capacity as usize) {
+            let count = (groups - base_group).min(capacity);
+            self.mesh_group_base = base_group;
+            bound = self.with_mesh_output(
+                list,
+                p,
+                compute,
+                &scratch,
+                |l| {
+                    // SAFETY: an open list with the compute half bound.
+                    unsafe { l.Dispatch(count, 1, 1) };
+                },
+                |l| {
+                    // SAFETY: the generated vertex shader reads this batch's output.
+                    unsafe { l.DrawInstanced(count * layout.max_primitives * 3, 1, 0, 0) };
+                },
+            );
+            if !bound {
+                break;
+            }
+        }
+        self.mesh_group_base = 0;
         self.mesh_at = [0; 2];
         bound
     }
@@ -4330,71 +4406,181 @@ impl State {
         if records == 0 {
             return true;
         }
-        // Match the bounded per-record scratch policy of GTA-67.
+        // The fallback shares one scratch buffer between vertex and index output.
         let vertex_stride = u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4;
         let index_stride = u64::from(layout.max_primitives) * 12;
-        static LARGE_SCRATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let large = *LARGE_SCRATCH.get_or_init(|| {
-            cfg!(feature = "diagnostics") && crate::switch::on("EPHEMERAL_MESH_SCRATCH_4X")
+        static SCRATCH_POLICY: std::sync::OnceLock<(bool, u64)> = std::sync::OnceLock::new();
+        let (rx580_slot, scale) = *SCRATCH_POLICY.get_or_init(|| {
+            let rx580_slot =
+                cfg!(feature = "diagnostics") && crate::switch::on("EPHEMERAL_MESH_SCRATCH_32M");
+            let scale = if cfg!(feature = "diagnostics")
+                && crate::switch::on("EPHEMERAL_MESH_SCRATCH_4X")
+            {
+                4
+            } else {
+                1
+            };
+            (rx580_slot, scale)
         });
-        let scratch_scale = if large { 4 } else { 1 };
-        let cap = ((scratch_scale << 20) / vertex_stride.max(1))
-            .min(((scratch_scale * 256) << 10) / index_stride.max(1))
-            .min(65_535) as u32;
+        // Explicit diagnostic sizes retain the per-list control.
+        let shared = if scale == 1 && !rx580_slot {
+            shared_mesh_geometry_ring()
+        } else {
+            None
+        };
+        let cap = if shared.is_some() || rx580_slot {
+            mesh_groups_in_slot(vertex_stride, index_stride)
+        } else {
+            ((scale << 20) / vertex_stride.max(1))
+                .min(((scale * 256) << 10) / index_stride.max(1))
+                .min(65_535) as u32
+        };
         if cap == 0 {
             return false;
         }
+        let batches = crate::indirect::mesh_batch_limit().min(65_535_u32.div_ceil(cap));
         let Some(dispatch) = host_signature(2, 12) else {
             return false;
         };
         let Some(draw) = host_signature(0, 16) else {
             return false;
         };
-        let Some(scratch) = Self::mesh_scratch(list, *layout, cap) else {
-            return false;
-        };
-        let Some(bounded) = crate::indirect::bound(list, args, count, (10, stride, records)) else {
-            return false;
+        let per_list_scratch = if shared.is_none() {
+            let Some(buffer) = Self::mesh_scratch(list, *layout, cap) else {
+                return false;
+            };
+            Some(buffer)
+        } else {
+            None
         };
         let Some(output) = crate::indirect::mesh_arguments(
             list,
-            &bounded,
+            args,
             count,
-            stride,
-            records,
-            cap,
-            layout.max_primitives * 3,
+            (stride, records),
+            (cap, layout.max_primitives * 3, batches),
         ) else {
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
             return false;
         };
-        // SAFETY: the list retains the buffer and the offset lies in it.
-        let base = unsafe { scratch.GetGPUVirtualAddress() };
-        self.mesh_at = [
-            base,
-            base + (vertex_stride * u64::from(cap)).next_multiple_of(256),
-        ];
+        let vertex_bytes = (vertex_stride * u64::from(cap)).next_multiple_of(256);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            self.op_text(
+                format!("mesh fallback indirect max {records}, {batches} batches of up to {cap} groups per record"),
+                false,
+            )
+        });
+        #[cfg(feature = "diagnostics")]
+        let (pipeline_id, heaps) = (self.pipeline, self.heaps);
+        #[cfg(feature = "diagnostics")]
+        let probe = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| crate::switch::on("EPHEMERAL_MESH_PROBE"))
+                && crate::frame::current() >= 4000
+                && crate::host::MESH_PROBE_LOGGED.load(Ordering::Relaxed) < 32
+        };
+        // Each dispatch/draw pair reuses a geometry slot from the ring (or the
+        // per-list buffer when shared ring is disabled).
+        use crate::indirect::{MESH_BATCH_BYTES, MESH_DRAW_OFFSET};
         let mut ran = true;
-        for index in 0..records {
-            let offset = u64::from(index) * 32;
+        for index in 0..u64::from(records) * u64::from(batches) {
+            let offset = index * MESH_BATCH_BYTES;
+            self.mesh_group_base = (index % u64::from(batches)) as u32 * cap;
+            let ring_slot = shared.map(|_| {
+                let slot = (self.mesh_ring & 3) as u8;
+                self.mesh_ring = self.mesh_ring.wrapping_add(1);
+                slot
+            });
+            let scratch = match (shared, ring_slot, &per_list_scratch) {
+                (Some(ring), Some(slot), _) => &ring[usize::from(slot)],
+                (_, _, Some(buffer)) => buffer,
+                _ => return false,
+            };
+            // SAFETY: the host or the list retains the buffer and the offset lies in it.
+            let base = unsafe { scratch.GetGPUVirtualAddress() };
+            self.mesh_at = [base, base + vertex_bytes];
+            #[cfg(feature = "diagnostics")]
+            let mesh_at = self.mesh_at;
             ran = self.with_mesh_output(
                 list,
                 p,
                 compute,
+                scratch,
                 |l| {
                     // SAFETY: live arguments in INDIRECT_ARGUMENT and open list.
                     unsafe { l.ExecuteIndirect(&dispatch, 1, &output, offset, None, 0) };
+                    #[cfg(feature = "diagnostics")]
+                    if probe
+                        && index == 0
+                        && let Some(rb) =
+                            crate::host::host().and_then(|h| h.read_back_buffer(144))
+                    {
+                        // SAFETY: open list with live `output` and `scratch` buffers.
+                        unsafe {
+                            l.ResourceBarrier(&[
+                                crate::indirect::uav_barrier(),
+                                crate::host::transition(
+                                    &output,
+                                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                ),
+                                crate::host::transition(
+                                    scratch,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                ),
+                            ]);
+                            l.CopyBufferRegion(&rb, 0, &output, 0, 32);
+                            l.CopyBufferRegion(&rb, 32, scratch, 0, 48);
+                            l.CopyBufferRegion(&rb, 80, scratch, vertex_bytes, 48);
+                            if cap >= 2 {
+                                l.CopyBufferRegion(
+                                    &rb,
+                                    128,
+                                    scratch,
+                                    vertex_bytes + index_stride,
+                                    16,
+                                );
+                            }
+                            l.ResourceBarrier(&[
+                                crate::host::transition(
+                                    &output,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                ),
+                                crate::host::transition(
+                                    scratch,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                ),
+                            ]);
+                        }
+                        list.defer_mesh_probe(
+                            rb,
+                            format!(
+                                "frame={} pipeline={:#x} cap={cap} v_stride={vertex_stride} i_stride={index_stride} max_v={} max_p={} heaps={heaps:#x?} mesh_at={mesh_at:#x?}",
+                                crate::frame::current(),
+                                pipeline_id,
+                                layout.max_vertices,
+                                layout.max_primitives,
+                            ),
+                        );
+                    }
                 },
                 |l| {
                     // SAFETY: same buffer, at the draw portion of this record.
-                    unsafe { l.ExecuteIndirect(&draw, 1, &output, offset + 16, None, 0) };
+                    unsafe {
+                        l.ExecuteIndirect(&draw, 1, &output, offset + MESH_DRAW_OFFSET, None, 0)
+                    };
                 },
             );
             if !ran {
                 break;
             }
         }
+        self.mesh_group_base = 0;
         // SAFETY: the converter left this buffer in INDIRECT_ARGUMENT.
         unsafe {
             list.list.ResourceBarrier(&[crate::host::transition(
@@ -4412,26 +4598,28 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         compute: &HostPipeline,
+        scratch: &ID3D12Resource,
         dispatch: impl FnOnce(&ID3D12GraphicsCommandList),
         draw: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> bool {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        if !self.mesh_bind_compute(list, compute) {
+        self.host_roots[1] = 0;
+        if !self.bind(list, compute, true) {
             return false;
         }
         let l = &list.list;
+        // Lists can be recorded independently and reuse the same ring slot.
+        // SAFETY: order any earlier UAV access on the queue before overwriting scratch.
+        unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier_for(Some(scratch))]) };
         dispatch(l);
         // SAFETY: order scratch UAV writes before the vertex shader's reads.
-        unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
+        unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier_for(Some(scratch))]) };
         if !self.prepare_pipeline(list, p, false) {
             return false;
         }
         // SAFETY: an open list with the generated graphics pipeline bound.
         unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) };
         draw(l);
-        // SAFETY: order the read before another mesh dispatch reuses the scratch buffer.
-        unsafe { l.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -4572,7 +4760,8 @@ impl State {
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        // Mesh expansion runs on compute with the graphics arguments of the guest draw.
+        if compute && self.mesh_at == [0; 2] {
             &self.compute
         } else {
             &self.graphics
@@ -6274,6 +6463,44 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn bake_sources_only_requires_every_candidate_to_be_ready() {
+        use super::bake_sources_ready;
+        assert!(!bake_sources_ready([1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 0]));
+        assert!(!bake_sources_ready([1, 5, 1, 1, 0, 1, 1, 1, 0]));
+        assert!(!bake_sources_ready([1, 4, 1, 1, 0, 1, 0, 1, 1]));
+    }
+
+    #[test]
+    fn mesh_compute_reads_graphics_constants_without_replacing_compute_state() {
+        use ephemeral_shader::RootType;
+        let mut state = super::State::default();
+        state.set_constants(false, 0, &[17], 0);
+        state.set_constants(true, 0, &[29], 0);
+        let value = |s: &super::State, compute| s.user_value(compute, 0, RootType::Constants, 0);
+        assert_eq!(value(&state, true), 29);
+        state.mesh_at = [0x1000, 0x2000];
+        assert_eq!(value(&state, true), 17);
+        assert_eq!(value(&state, false), 17);
+        state.mesh_at = [0; 2];
+        assert_eq!(value(&state, true), 29);
+    }
+
+    #[test]
+    fn indirect_mesh_slot_covers_large_records_and_bounds_aligned_output() {
+        let vertex_bytes = 256 * 16 * 4;
+        let index_bytes = 126 * 12;
+        let groups = u64::from(super::mesh_groups_in_slot(vertex_bytes, index_bytes));
+        assert!(groups >= 1_248);
+        assert!((groups * vertex_bytes).next_multiple_of(256) + groups * index_bytes <= 32 << 20);
+
+        let groups = u64::from(super::mesh_groups_in_slot(13_316, 1_512));
+        assert!((groups * 13_316).next_multiple_of(256) + groups * 1_512 <= 32 << 20);
+        assert_eq!(super::mesh_groups_in_slot(4, 12), 65_535);
+        assert_eq!(super::mesh_groups_in_slot(0, 0), 0);
+    }
 
     /// Each pixel's sample 0 bit (16 mask bits a pixel) picks its quad bit;
     /// a mask that keeps all four pixels, or all samples, masks nothing.

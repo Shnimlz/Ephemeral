@@ -494,6 +494,8 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// Previously requested PSOs, ahead of speculative work at creation.
+    warm: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -507,6 +509,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            warm: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -521,11 +524,12 @@ impl Queue {
         self.push_as(
             p,
             priority,
-            slow_limit() != usize::MAX && super::library::slow(&p.key),
+            priority == EARLY && super::library::was_used(&p.key),
+            priority == EARLY && slow_limit() != usize::MAX && super::library::slow(&p.key),
         )
     }
 
-    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, used: bool, slow: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -537,6 +541,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
+        } else if used {
+            self.warm.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
@@ -562,7 +568,7 @@ impl Queue {
             (p, MAKING)
         } else if textures_first && self.early_now != 0 {
             return None;
-        } else if let Some(p) = unclaimed(&mut self.early) {
+        } else if let Some(p) = unclaimed(&mut self.warm).or_else(|| unclaimed(&mut self.early)) {
             self.early_now += 1;
             (p, MAKING_EARLY)
         } else if self.slow_now < slow_limit {
@@ -959,15 +965,15 @@ mod tests {
         let (long, longer, asked, quick) = (new(), new(), new(), new());
         let mut queue = Queue::new();
         for p in [&long, &longer, &asked] {
-            assert_eq!(queue.push_as(p, EARLY, true), Some(true));
+            assert_eq!(queue.push_as(p, EARLY, false, true), Some(true));
         }
-        assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&quick, EARLY, false, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
         assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &quick));
         assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &long));
         assert!(queue.pop(false, 1, false).is_none());
-        assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
+        assert_eq!(queue.push_as(&asked, REQUESTED, false, true), Some(false));
         assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), &asked));
         assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(queue.pop(false, 1, false).is_none());
@@ -977,17 +983,43 @@ mod tests {
     }
 
     #[test]
+    fn previously_used_pipelines_prewarm_before_speculative_work() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (speculative, warm, promoted, requested) = (new(), new(), new(), new());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&speculative, EARLY, false, false), Some(true));
+        assert_eq!(queue.push_as(&warm, EARLY, true, false), Some(true));
+        assert_eq!(queue.push_as(&promoted, EARLY, true, false), Some(true));
+        assert_eq!(
+            queue.push_as(&requested, REQUESTED, false, false),
+            Some(true)
+        );
+        assert_eq!(
+            queue.push_as(&promoted, REQUESTED, false, false),
+            Some(false)
+        );
+
+        for expected in [&requested, &promoted, &warm, &speculative] {
+            assert!(Arc::ptr_eq(&queue.pop(false, 1, false).unwrap(), expected));
+        }
+        assert!(queue.pop(false, 1, false).is_none());
+    }
+
+    #[test]
     fn texture_backlog_limits_early_claims_without_blocking_requested_work() {
         let new = || Arc::new(Pending::new(Vec::new(), None));
         let (first, second, slow, requested) = (new(), new(), new(), new());
         let mut queue = Queue::new();
         for p in [&first, &second] {
-            assert_eq!(queue.push_as(p, EARLY, false), Some(true));
+            assert_eq!(queue.push_as(p, EARLY, false, false), Some(true));
         }
-        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&slow, EARLY, false, true), Some(true));
         assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &first));
         assert!(queue.pop(false, 1, true).is_none());
-        assert_eq!(queue.push_as(&requested, REQUESTED, false), Some(true));
+        assert_eq!(
+            queue.push_as(&requested, REQUESTED, false, false),
+            Some(true)
+        );
         assert!(Arc::ptr_eq(&queue.pop(false, 1, true).unwrap(), &requested));
 
         queue.release_early(first.queue_state.load(Ordering::Relaxed));

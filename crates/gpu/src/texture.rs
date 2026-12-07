@@ -73,6 +73,8 @@ pub(crate) struct Staging {
     /// uploaded all of it again, changed or not: 5,411 subresource copies
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
+    /// The staging buffer has a complete detiling pass for the available mips.
+    staged: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
@@ -882,6 +884,15 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.uploaded.store(true, Relaxed);
         return;
     }
+    // A dirty flag can come from a level change before any bytes were read.
+    // Establish the first staging image before recording a GPU copy from it.
+    if !staging.staged.load(std::sync::atomic::Ordering::Acquire) {
+        staging.refresh();
+        if !staging.staged.load(std::sync::atomic::Ordering::Acquire) {
+            list.defer_texture(staging);
+            return;
+        }
+    }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
@@ -1416,6 +1427,10 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        if !self.staged.load(std::sync::atomic::Ordering::Acquire) {
+            last.hash = None;
+            last.asked = 0;
+        }
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
@@ -1432,7 +1447,9 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                if !self.detile(read) {
+                    last.asked = 0;
+                }
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1519,14 +1536,13 @@ impl Staging {
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = digest(read);
-                if last.hash == Some(hash) {
+                if !has_partial_update(last.hash, hash, read) {
+                    return false;
+                }
+                if !self.detile(read) {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
-                    return false;
-                }
-                self.detile(read);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1546,9 +1562,11 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
+                if !self.detile(tiled) {
+                    return 0;
+                }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1563,9 +1581,11 @@ impl Staging {
         if last.hash == Some(hash) {
             return size;
         }
+        if !self.detile(tiled) {
+            return 0;
+        }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1586,8 +1606,10 @@ impl Staging {
             }
             let hash = digest(read);
             if last.hash != Some(hash) {
+                if !self.detile(read) {
+                    return false;
+                }
                 last.hash = Some(hash);
-                self.detile(read);
             }
             true
         });
@@ -1625,9 +1647,8 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 {
+            if got != 0 && self.detile(read) {
                 last.hash = Some(digest(read));
-                self.detile(read);
             }
             got
         });
@@ -1644,8 +1665,8 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn detile(&self, tiled: &[u8]) -> bool {
+        use std::sync::atomic::Ordering::Release;
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1705,10 +1726,18 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
-                return;
+                self.staged.store(false, Release);
+                return false;
             }
         }
+        self.dirty.store(true, Release);
+        self.staged.store(true, Release);
+        true
     }
+}
+
+fn has_partial_update(previous: Option<Digest>, hash: Digest, read: &[u8]) -> bool {
+    previous != Some(hash) && read.iter().any(|&byte| byte != 0)
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -2115,7 +2144,8 @@ fn staging(
         bytes: total,
         memory,
         last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
+        dirty: std::sync::atomic::AtomicBool::new(false),
+        staged: std::sync::atomic::AtomicBool::new(false),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
@@ -2130,6 +2160,20 @@ fn staging(
 
 #[cfg(test)]
 mod title_memory_tests {
+    #[test]
+    fn partial_zero_read_is_not_a_new_staging_image() {
+        use super::{digest, has_partial_update};
+
+        let mapped = [1, 2, 3, 0];
+        let missing = [0; 4];
+        let previous = Some(digest(&mapped));
+        assert!(!has_partial_update(None, digest(&missing), &missing));
+        assert!(!has_partial_update(previous, digest(&missing), &missing));
+        assert!(!has_partial_update(previous, digest(&mapped), &mapped));
+        assert!(has_partial_update(None, digest(&mapped), &mapped));
+        assert_ne!(previous, Some(digest(&missing)));
+    }
+
     use super::with_title;
 
     /// Title memory whose tail is reserved and not committed reads through

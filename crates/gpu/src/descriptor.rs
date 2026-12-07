@@ -138,6 +138,11 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_inner(handle, false);
+}
+
+#[cfg(windows)]
+fn mirror_inner(handle: u64, remake: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -157,7 +162,11 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                if remake {
+                    host.remirror_placed(index, handle);
+                } else {
+                    host.mirror(index, handle, false);
+                }
             }
         }
     }
@@ -1400,9 +1409,20 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    let eager = !many && crate::resource::small_unordered_texture(resource as This);
+    if many || eager {
         // Makes it, and notes it made.
-        let _ = crate::resource::host_copy(resource as This);
+        if crate::resource::host_copy(resource as This).is_some() && eager {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static MATERIALIZED: AtomicU64 = AtomicU64::new(0);
+            let count = MATERIALIZED.fetch_add(1, Ordering::Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::info!(
+                    count,
+                    "small unordered textures materialized with their views"
+                );
+            }
+        }
     } else if !crate::resource::host_waits(resource as This) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
@@ -1459,6 +1479,10 @@ pub(crate) fn make_waiting() {
 }
 
 fn record(handle: u64, view: View) {
+    record_with(handle, view, false);
+}
+
+fn record_with(handle: u64, view: View, remake: bool) {
     if handle == 0 {
         return;
     }
@@ -1466,7 +1490,9 @@ fn record(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
-    mirror(handle);
+    mirror_inner(handle, remake);
+    #[cfg(not(windows))]
+    let _ = remake;
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -1613,7 +1639,7 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(false, resource, desc);
-        record(handle, View::Placed(false, resource, desc));
+        record_with(handle, View::Placed(false, resource, desc), true);
     }
 }
 
@@ -1625,7 +1651,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(true, resource, desc);
-        record(handle, View::Placed(true, resource, desc));
+        record_with(handle, View::Placed(true, resource, desc), true);
     }
 }
 

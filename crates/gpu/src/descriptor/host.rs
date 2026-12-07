@@ -2481,6 +2481,26 @@ impl HostHeap {
         let _ = self.mirror(index, handle, true);
     }
 
+    /// Remakes host slot `index` when a placed view is written again at
+    /// `handle` with the same normalized description and address (`key`),
+    /// so a replaced backing is bound instead of keeping the old backing
+    /// whose release would later zero the slot.
+    pub(crate) fn remirror_placed(&self, index: u32, handle: u64) {
+        let key = record_key(handle);
+        let remade = if index < self.count && key != 0 {
+            let _made = self.made.lock(index);
+            if self.made.get(index) == Some(key) {
+                self.unmake(index);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = self.mirror(index, handle, remade);
+    }
+
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
     /// placed textures whose first level with memory changed since the
     /// last call ([`levels_changed`]), each from the view it was made
@@ -7363,6 +7383,102 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn placed_srv_and_uav_remake_slot_when_recreated_with_same_record() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let mut backing_a: Option<ID3D12Resource> = None;
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: valid heap properties, resource description, and out pointer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut backing_a,
+                )
+                .expect("committed buffer");
+        }
+        let backing_a = backing_a.expect("backing A");
+
+        let resource: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
+        let srv: [u32; 16] = [0, 1, 0x1688, 0, 0, 0, 64, 4, 0, 0, 0x1000, 0x6, 0, 0, 0, 0];
+        let uav: [u32; 16] = [0, 1, 0, 0, 64, 4, 0, 0, 0, 0, 0x2000, 0x6, 0, 0, 0, 0];
+
+        for (slot_index, create, desc) in [
+            (
+                0u32,
+                super::super::create_placed_srv
+                    as extern "system" fn(
+                        crate::object::This,
+                        *const [u32; 14],
+                        *const [u32; 16],
+                        u64,
+                    ),
+                srv,
+            ),
+            (
+                1u32,
+                super::super::create_placed_uav
+                    as extern "system" fn(
+                        crate::object::This,
+                        *const [u32; 14],
+                        *const [u32; 16],
+                        u64,
+                    ),
+                uav,
+            ),
+        ] {
+            let mut slot = [0u32; 8];
+            let handle = slot.as_mut_ptr() as u64;
+            create(std::ptr::null(), &resource, &desc, handle);
+            let _ = heap.mirror(slot_index, handle, true);
+            assert!(heap.made(slot_index));
+
+            // Simulate the slot still holding an earlier backing A when the
+            // title recreates the placed view with the same normalized shape
+            // and virtual address.
+            heap.keep(slot_index, Some(backing_a.clone()));
+            assert_eq!(
+                heap.kept_in(slot_index)
+                    .map(|r| windows::core::Interface::as_raw(&r)),
+                Some(windows::core::Interface::as_raw(&backing_a))
+            );
+
+            create(std::ptr::null(), &resource, &desc, handle);
+            heap.remirror_placed(slot_index, handle);
+            assert!(heap.made(slot_index));
+            assert_ne!(
+                heap.kept_in(slot_index)
+                    .map(|r| windows::core::Interface::as_raw(&r)),
+                Some(windows::core::Interface::as_raw(&backing_a))
+            );
+        }
     }
 }
 

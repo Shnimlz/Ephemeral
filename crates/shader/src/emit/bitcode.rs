@@ -439,16 +439,17 @@ impl Module {
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
-    pub(crate) fn used_pixel_inputs(&self, count: usize) -> Vec<bool> {
-        let mut used = vec![false; count];
+    pub(crate) fn used_pixel_input_columns(&self, count: usize) -> Vec<u8> {
+        let mut used = vec![0; count];
         for id in self.blocks.iter().flat_map(|block| &block.body) {
             if let Op::Call(func, args) = &self.insts[*id as usize].op
                 && self.funcs[*func as usize]
                     .name
                     .starts_with("dx.op.loadInput.")
                 && let Some(input) = self.int_value(args[1])
+                && let Some(col) = self.int_value(args[3])
             {
-                used[input as usize] = true;
+                used[input as usize] |= 1 << col;
             }
         }
         used

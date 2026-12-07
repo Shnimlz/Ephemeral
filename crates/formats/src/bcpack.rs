@@ -116,6 +116,19 @@ impl Reader<'_> {
     fn u16(&mut self) -> u16 {
         u16::from_le_bytes(self.bytes())
     }
+
+    fn bc7_indices(&mut self) -> Bc7Ix {
+        let mut indices = Bc7Ix {
+            bits: [self.u8(), self.u8()],
+            ..Default::default()
+        };
+        // The decoder starts its index data at the word immediately after
+        // the widths, including the word that repeats them in most entries.
+        for index in indices.ix.as_flattened_mut() {
+            *index = self.u16() as i16;
+        }
+        indices
+    }
 }
 
 impl Tables {
@@ -222,17 +235,7 @@ impl Tables {
                 for v in ep.rows.as_flattened_mut() {
                     *v = r.u16();
                 }
-                let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
-                    ..Default::default()
-                };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
-                }
-                (ep, ix)
+                (ep, r.bc7_indices())
             })
             .collect();
         Ok(Tables {
@@ -1179,6 +1182,21 @@ fn bc6<'a>(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn bc7_dictionary_reads_the_word_after_the_widths_as_index_zero() {
+        let mut bytes = vec![3, 2];
+        for index in -16i16..16 {
+            bytes.extend(index.to_le_bytes());
+        }
+        bytes.push(0xaa);
+        let mut reader = super::Reader(&bytes);
+        let indices = reader.bc7_indices();
+        assert_eq!(indices.bits, [3, 2]);
+        assert_eq!(indices.ix[0], std::array::from_fn(|i| i as i16 - 16));
+        assert_eq!(indices.ix[1], std::array::from_fn(|i| i as i16));
+        assert_eq!(reader.u8(), 0xaa);
+    }
+
+    #[test]
     fn bc7_rotation_only_in_modes_4_and_5() {
         use super::{bc7_precision, rotation};
         for mode in 0u16..8 {
@@ -1629,15 +1647,29 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// The file's BC7 section ends with 255 fixed-size entries. The decoder
+    /// consumes the two index sets as written, before packing the anchors.
     #[test]
     fn bc7_dictionary_indices_line_up() {
-        let t = Tables::builtin().unwrap();
-        for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+        const ENTRY_SIZE: usize = 116;
+        const INDEX_START: usize = 52;
+        let path = std::env::var_os("EPHEMERAL_BCPACK_TABLES").unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let tables = Tables::parse(&bytes).unwrap();
+        let start = bytes.len() - tables.bc7.len() * ENTRY_SIZE;
+        for ((_, indices), entry) in tables
+            .bc7
+            .iter()
+            .zip(bytes[start..].chunks_exact(ENTRY_SIZE))
+        {
+            for (&index, raw) in indices
+                .ix
+                .as_flattened()
+                .iter()
+                .zip(entry[INDEX_START..].chunks_exact(2))
+            {
+                assert_eq!(index, i16::from_le_bytes([raw[0], raw[1]]));
+            }
         }
     }
 }

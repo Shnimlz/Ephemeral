@@ -64,7 +64,7 @@ pub(crate) unsafe fn disarm_watchdog(base: usize, hash: &blake3::Hash) -> usize 
         .count()
 }
 
-/// Environment variable that pins the title's internal render scale
+/// Environment variable that pins the title's own upscaler's render scale
 /// (`0.2..=1.0` of the output size). Testing lever, off by default.
 pub(crate) const RENDER_SCALE_ENV: &str = "EPHEMERAL_RENDER_SCALE";
 /// Environment variable that makes the title use its own temporal upscaler
@@ -88,24 +88,10 @@ const OWN_UPSCALER: Patch<'static> = Patch {
     new: &[0x0F, 0x1F, 0x00],
 };
 
-/// Read-only float constants of this build usable as the FSR scale:
-/// value, RVA.
-const FSR_SCALES: [(f32, usize); 4] = [
-    (0.5, 0x5fc6edc),
-    (0.4, 0x5fc6f90),
-    (1.0 / 3.0, 0x615a240),
-    (0.75, 0x6159b04),
-];
-
-/// The render-scale patches for `scale`, with the image at `base`:
-/// - the own upscaler's minimum scale (an immediate, 2/3 by default) set to
-///   `scale` and its maximum made equal to the minimum (`vmaxss` → `vmovss`),
-///   so the scale is fixed;
-/// - FSR's scale (a load of 2/3 on Series S) pointed at a constant equal to
-///   `scale`, when this build has one, and its maximum size made the scaled
-///   size (vtable slot 11 → slot 10's function).
-fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
-    let mut patches = vec![
+/// FSR4 in this build requires a 1280x720 per-frame input. Only the
+/// title's own temporal upscaler accepts a configurable render scale.
+fn render_scale_patches(scale: f32) -> [OwnedPatch; 2] {
+    [
         OwnedPatch {
             what: "render scale: own upscaler minimum",
             rva: 0x28f1e7e,
@@ -118,36 +104,7 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
             expect: vec![0xC5, 0xFA, 0x5F, 0x86, 0x90, 0, 0, 0],
             new: vec![0xC5, 0xFA, 0x10, 0x86, 0x90, 0, 0, 0],
         },
-    ];
-    if !fsr {
-        return patches;
-    }
-    match FSR_SCALES.iter().find(|(v, _)| (v - scale).abs() < 1e-3) {
-        Some(&(_, constant)) => {
-            // vmovss xmm0, [rip + disp32]; the next instruction is at +8.
-            const LOAD: usize = 0x28ef6b2;
-            let disp = (constant as i64 - (LOAD as i64 + 8)) as i32;
-            let mut new = vec![0xC5, 0xFA, 0x10, 0x05];
-            new.extend_from_slice(&disp.to_le_bytes());
-            patches.push(OwnedPatch {
-                what: "render scale: FSR scale",
-                rva: LOAD,
-                expect: vec![0xC5, 0xFA, 0x10, 0x05, 0xA2, 0xE2, 0x86, 0x03],
-                new,
-            });
-            patches.push(OwnedPatch {
-                what: "render scale: FSR maximum = scaled size",
-                rva: 0x6300ba8,
-                expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
-                new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
-            });
-        }
-        None => tracing::warn!(
-            scale,
-            "no FSR constant for this scale (0.5, 0.4, 1/3, 0.75); FSR keeps its own (use {OWN_UPSCALER_ENV}=1)"
-        ),
-    }
-    patches
+    ]
 }
 
 /// The scale `EPHEMERAL_RENDER_SCALE` asks for, if valid.
@@ -182,7 +139,7 @@ pub(crate) unsafe fn resolution_levers(base: usize, hash: &blake3::Hash) -> usiz
         match parse_scale(&text) {
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
-                for p in render_scale_patches(base, scale, !own) {
+                for p in render_scale_patches(scale) {
                     let p = Patch {
                         what: p.what,
                         rva: p.rva,
@@ -241,20 +198,12 @@ mod tests {
     }
 
     #[test]
-    fn half_scale_patches_both_upscalers() {
-        let base = 0x7ff0_0000_0000;
-        let p = render_scale_patches(base, 0.5, true);
-        assert_eq!(p.len(), 4);
-        assert_eq!(p[0].new, 0.5f32.to_le_bytes());
-        // The FSR load now reads 0.5 at 0x5fc6edc: disp from the next instruction.
-        assert_eq!(p[2].new, [0xC5, 0xFA, 0x10, 0x05, 0x22, 0x78, 0x6D, 0x03]);
-        assert_eq!(p[3].new, ((base + 0x28ef680) as u64).to_le_bytes());
-        assert!(p.iter().all(|p| p.new.len() == p.expect.len()));
-    }
-
-    #[test]
-    fn odd_scales_patch_only_the_own_upscaler() {
-        assert_eq!(render_scale_patches(0, 0.6, true).len(), 2);
-        assert_eq!(render_scale_patches(0, 0.5, false).len(), 2);
+    fn render_scale_leaves_the_fixed_fsr_configuration_intact() {
+        for scale in [0.2_f32, 0.5, 2.0 / 3.0, 0.75, 1.0] {
+            let patches = render_scale_patches(scale);
+            assert_eq!(patches.each_ref().map(|p| p.rva), [0x28f1e7e, 0x28f1e87]);
+            assert_eq!(patches[0].new, scale.to_le_bytes());
+            assert!(patches.iter().all(|p| p.new.len() == p.expect.len()));
+        }
     }
 }

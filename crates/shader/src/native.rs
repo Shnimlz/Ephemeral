@@ -121,6 +121,8 @@ const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
 const FSPX_VERSION: u32 = 1;
+/// The title's root signature flags, where the caller has them.
+pub const FSPX_ROOT_FLAGS: u32 = 0x7F;
 const FSPX_HEADER: usize = 0x10;
 const FSPX_PACKET: u32 = 0;
 const FSPX_CODE: u32 = 6;
@@ -448,6 +450,55 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
+/// Places the descriptor heaps a 0x218 root signature's flags name, in the
+/// user SGPRs an SM 6.6 dynamic-resource program reads them from. Ported from
+/// VIctory-xmem 241c79e (`victory-shader/src/native.rs`).
+fn heaps_from_flags(
+    layout: &mut Vec<RootParam>,
+    user_sgprs: u8,
+    f: u32,
+) -> Result<(), ShaderError> {
+    let taken: Vec<u8> = layout
+        .iter()
+        .filter(|p| matches!(p.root, RootType::Table | RootType::Descriptor))
+        .map(|p| p.user_data)
+        .collect();
+    let views = f & 0x400 != 0;
+    let samplers = f & 0x800 != 0;
+    let mut heaps = Vec::new();
+    if views {
+        heaps.push((RootType::ResourceHeap, if samplers { 2 } else { 1 }, 0xFE));
+    }
+    if samplers {
+        heaps.push((RootType::SamplerHeap, 1, 0xFF));
+    }
+    for (root, at, slot) in heaps {
+        let Some(x) = user_sgprs.checked_sub(at) else {
+            continue;
+        };
+        if taken.contains(&x) {
+            return Err(Malformed("a heap where the root signature puts a table"));
+        }
+        for p in layout.iter_mut() {
+            if p.root == RootType::Constants
+                && p.user_data < x
+                && u32::from(p.user_data) + p.sgprs > u32::from(x)
+            {
+                p.sgprs = u32::from(x - p.user_data);
+            }
+        }
+        layout.push(RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: x,
+            slot,
+        });
+    }
+    Ok(())
+}
+
 /// The compute program of an `ACCC` part, which a container carries in place
 /// of `DXIL` when another compiler made the native code (the AMD
 /// FidelityFX upscaler's shaders). Layout as observed (offsets from "FSPX"):
@@ -551,6 +602,10 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
+    let rsrc2 = u32_at(packet, PACKET_RSRC2)?;
+    if let Ok(f) = entry(FSPX_ROOT_FLAGS).and_then(|b| u32_at(b, 0)) {
+        heaps_from_flags(&mut layout, ((rsrc2 >> 1) & 0x1f) as u8, f)?;
+    }
     Ok(NativeProgram {
         stage: HwStage::Cs,
         wave64,
@@ -558,7 +613,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         layout,
         used,
         io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            rsrc2,
             threads: [threads(0)?, threads(1)?, threads(2)?],
         }),
         code: code.to_vec(),
@@ -1250,5 +1305,55 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    #[test]
+    fn root_flags_place_the_descriptor_heaps() {
+        let constants = |sgprs, user_data| RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot: 0,
+        };
+        let mut layout = vec![constants(4, 0)];
+        heaps_from_flags(&mut layout, 2, 0xC00).unwrap();
+        assert_eq!(
+            layout[0].sgprs, 1,
+            "a heap truncates the constants it shares"
+        );
+        assert_eq!(
+            layout[1..],
+            [
+                RootParam {
+                    root: RootType::ResourceHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0xFE,
+                },
+                RootParam {
+                    root: RootType::SamplerHeap,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 1,
+                    slot: 0xFF,
+                },
+            ]
+        );
+
+        let table = |user_data| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot: 1,
+        };
+        let mut conflict = vec![table(0)];
+        assert!(heaps_from_flags(&mut conflict, 2, 0xC00).is_err());
     }
 }

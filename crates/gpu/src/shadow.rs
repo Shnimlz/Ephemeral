@@ -485,7 +485,12 @@ fn card_room_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && budget != 0
+        && let limit = (budget / 100 * hundredths).min(crate::resource::dedicated_vram_line(
+            budget,
+            crate::resource::video_memory_margin(budget),
+        ))
+        && used.saturating_add(bytes) > limit
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -499,7 +504,7 @@ fn card_room_for(size: u64, bytes: u64) -> Option<ID3D12Resource> {
                 size >> 10,
                 used >> 20,
                 budget >> 20,
-                (budget / 100 * hundredths) >> 20,
+                limit >> 20,
                 CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
                 most >> 20,
                 n,
@@ -603,7 +608,11 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used.saturating_add(size)
+            > (budget / 10 * 8).min(crate::resource::dedicated_vram_line(
+                budget,
+                crate::resource::video_memory_margin(budget),
+            ))
     {
         return None;
     }
@@ -1625,14 +1634,18 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    const KEPT: usize = 64 << 20;
+    if v.capacity() > KEPT {
+        drop(v);
+        return;
+    }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if total > KEPT {
             break;
         }
         kept += 1;
@@ -7022,5 +7035,35 @@ mod made_tests {
             "one copy for all"
         );
         assert_eq!(made, u64::from(make_unlocked()));
+    }
+
+    #[test]
+    fn snapshot_pool_caps_total_and_rejects_oversized_buffers() {
+        let mut drained = Vec::new();
+        {
+            let mut pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::swap(&mut *pool, &mut drained);
+        }
+
+        super::give_back(Vec::with_capacity(65 << 20));
+        assert_eq!(
+            super::POOL.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            0,
+            "oversized snapshot buffer is dropped immediately"
+        );
+
+        super::give_back(Vec::with_capacity(40 << 20));
+        super::give_back(Vec::with_capacity(32 << 20));
+        {
+            let mut pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let total: usize = pool.iter().map(Vec::capacity).sum();
+            assert!(
+                total <= (64 << 20),
+                "snapshot pool total {total} exceeds 64 MiB"
+            );
+            assert_eq!(pool.len(), 1);
+            pool.clear();
+            *pool = drained;
+        }
     }
 }

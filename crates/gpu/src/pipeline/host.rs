@@ -679,13 +679,9 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes.
-                    let ours = if uav {
-                        slot == ephemeral_shader::emit::SLOT_FAULTS
-                    } else {
-                        slot == ephemeral_shader::emit::SLOT_STRIDES
-                            || slot == ephemeral_shader::emit::SLOT_MEMORY
-                    };
+                    // address, its fault notes, and the mesh-as-compute
+                    // scratch UAVs (`Set*RootUnorderedAccessView`).
+                    let ours = stays_root_descriptor(kind, slot);
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
                         && !ours
                         && bounded_root_srvs()
@@ -1288,6 +1284,16 @@ fn mesh_pipeline(
     }
 }
 
+fn stays_root_descriptor(kind: D3D12_ROOT_PARAMETER_TYPE, slot: u8) -> bool {
+    if kind == D3D12_ROOT_PARAMETER_TYPE_UAV {
+        slot == ephemeral_shader::emit::SLOT_FAULTS
+            || slot == ephemeral_shader::emit::SLOT_MESH_VERTICES
+            || slot == ephemeral_shader::emit::SLOT_MESH_INDICES
+    } else {
+        slot == ephemeral_shader::emit::SLOT_STRIDES || slot == ephemeral_shader::emit::SLOT_MEMORY
+    }
+}
+
 /// The bytes of shader code (none for an absent stage).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
@@ -1874,5 +1880,36 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    /// Mesh-as-compute scratch UAVs are bound with `Set*RootUnorderedAccessView`
+    /// and must stay root UAV descriptors even when `bounded_root_srvs()` is on.
+    #[test]
+    fn mesh_scratch_uavs_stay_root_descriptors() {
+        use ephemeral_shader::emit::{
+            SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_INDICES, SLOT_MESH_VERTICES, SLOT_STRIDES,
+        };
+        assert!(stays_root_descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+            SLOT_MESH_VERTICES
+        ));
+        assert!(stays_root_descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+            SLOT_MESH_INDICES
+        ));
+        assert!(stays_root_descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+            SLOT_FAULTS
+        ));
+        assert!(!stays_root_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0));
+        assert!(stays_root_descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            SLOT_STRIDES
+        ));
+        assert!(stays_root_descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            SLOT_MEMORY
+        ));
+        assert!(!stays_root_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 3));
     }
 }

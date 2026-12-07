@@ -509,7 +509,11 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    texture_bytes().saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+pub(crate) fn texture_bytes() -> u64 {
+    lock(&TEXTURES).blocks() as u64 * BLOCK
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -646,7 +650,7 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
         .any(|r| r.0 == raw)
 }
 
-fn made_now(texture: &ID3D12Resource) {
+pub(crate) fn made_now(texture: &ID3D12Resource) {
     let now = now();
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     while recent.front().is_some_and(|r| r.1 + 1000 < now) {
@@ -695,6 +699,55 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     }
 }
 
+// Older Windows bindings omit the tight alignment feature and resource flag.
+const TIGHT_ALIGNMENT_FEATURE: D3D12_FEATURE = D3D12_FEATURE(54);
+const USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+fn supports_tight_alignment(device: &ID3D12Device) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut tier = 0_u32;
+        // SAFETY: the feature writes one tier value.
+        let queried = unsafe {
+            device.CheckFeatureSupport(
+                TIGHT_ALIGNMENT_FEATURE,
+                (&raw mut tier).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        let supported = queried.is_ok() && tier != 0;
+        tracing::info!(supported, tier, "texture pool tight alignment support");
+        supported
+    })
+}
+
+fn texture_allocation(
+    device: &ID3D12Device,
+    mut desc: D3D12_RESOURCE_DESC,
+) -> (D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO) {
+    if supports_tight_alignment(device) {
+        let tight = D3D12_RESOURCE_DESC {
+            Alignment: 0,
+            Flags: desc.Flags | USE_TIGHT_ALIGNMENT,
+            ..desc
+        };
+        // SAFETY: query with an initialized resource description.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[tight]) };
+        if info.SizeInBytes != u64::MAX && info.Alignment.is_power_of_two() {
+            return (tight, info);
+        }
+    }
+    desc.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    // SAFETY: queries with initialized resource descriptions.
+    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment != desc.Alignment {
+        desc.Alignment = 0;
+        // SAFETY: queries with an initialized resource description.
+        info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    }
+    (desc, info)
+}
+
 /// A texture of `desc` (no target, depth or unordered access) in a block;
 /// `None`: not pooled, or the host refused.
 ///
@@ -708,18 +761,8 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
-    let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        // SAFETY: The retry passes an initialized descriptor with default alignment.
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
+    let (d, info) = texture_allocation(device, unsafe { *desc });
     if info.SizeInBytes == u64::MAX {
         return None;
     }

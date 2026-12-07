@@ -7,7 +7,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::object::{
     self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, ROOT_SIGNATURE, Table, This, guid,
@@ -175,7 +175,65 @@ pub extern "system" fn create_deserializer(
 struct RootSignature {
     object: Object,
     /// The serialized form, kept for translating pipelines later.
-    blob: Vec<u8>,
+    blob: Arc<[u8]>,
+}
+
+#[cfg(any(windows, test))]
+static ROOT_BLOBS: std::sync::Mutex<std::collections::BTreeMap<usize, Arc<[u8]>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(any(windows, test))]
+impl Drop for RootSignature {
+    fn drop(&mut self) {
+        ROOT_BLOBS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self as *const Self as usize));
+    }
+}
+
+/// The bytes of a live root signature created by this device.
+#[cfg(any(windows, test))]
+pub(crate) fn blob(this: This) -> Option<Arc<[u8]>> {
+    ROOT_BLOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(this as usize))
+        .cloned()
+}
+
+/// The console's `RTS0` part of a root signature blob, if it is a container.
+/// Ported from VIctory-xmem 241c79e (`victory-gpu/src/root.rs`).
+#[cfg(any(windows, test))]
+fn rts0(blob: &[u8]) -> Option<&[u8]> {
+    let u32_at = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    if !blob.starts_with(b"DXBC") {
+        return Some(blob);
+    }
+    let parts = u32_at(blob, 28)? as usize;
+    for k in 0..parts.min(64) {
+        let off = u32_at(blob, 32 + 4 * k)? as usize;
+        if blob.get(off..off + 4) == Some(b"RTS0") {
+            let size = u32_at(blob, off + 4)? as usize;
+            return blob.get(off + 8..off + 8 + size);
+        }
+    }
+    None
+}
+
+/// The console root signature's flags and parameter count. Ported from
+/// VIctory-xmem 241c79e (`victory-gpu/src/root.rs`).
+#[cfg(any(windows, test))]
+pub(crate) fn blob_flags(blob: &[u8]) -> Option<(u32, u32)> {
+    let r = rts0(blob)?;
+    let u32_at = |at: usize| {
+        r.get(at..at + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    Some((u32_at(20)?, u32_at(4)?))
 }
 
 /// Device method.
@@ -191,12 +249,17 @@ pub(crate) extern "system" fn create(
         return E_INVALIDARG;
     }
     // SAFETY: the title passes `size` bytes.
-    let blob = unsafe { std::slice::from_raw_parts(blob, size) }.to_vec();
+    let blob = Arc::from(unsafe { std::slice::from_raw_parts(blob, size) });
     tracing::debug!(size, "root signature");
     let root = Box::new(RootSignature {
         object: Object::new(&FUNCTIONS),
         blob,
     });
+    #[cfg(any(windows, test))]
+    ROOT_BLOBS.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        std::ptr::from_ref(root.as_ref()) as usize,
+        Arc::clone(&root.blob),
+    );
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
@@ -511,6 +574,35 @@ mod tests {
         let read = unsafe { &*deserializer.GetRootSignatureDesc() };
         assert_eq!((read.NumParameters, read.Flags.0), (0, 1));
         slot::<extern "system" fn(This) -> u32>(blob, 0x10)(blob);
+    }
+
+    /// The console root flags come from the `RTS0` part of a container, or
+    /// from a bare blob. Ported from VIctory-xmem 241c79e.
+    #[test]
+    fn console_root_flags_are_read_from_the_rts0_part() {
+        let mut bare = [0u8; 24];
+        bare[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bare[20..24].copy_from_slice(&0x0100_0001u32.to_le_bytes());
+        assert_eq!(blob_flags(&bare), Some((0x0100_0001, 3)));
+        assert_eq!(blob_flags(&bare[..20]), None);
+        let mut container = vec![0u8; 0x60];
+        container[0..4].copy_from_slice(b"DXBC");
+        container[28..32].copy_from_slice(&1u32.to_le_bytes());
+        container[32..36].copy_from_slice(&0x40u32.to_le_bytes());
+        container[0x40..0x44].copy_from_slice(b"RTS0");
+        container[0x44..0x48].copy_from_slice(&(bare.len() as u32).to_le_bytes());
+        container[0x48..0x48 + bare.len()].copy_from_slice(&bare);
+        assert_eq!(blob_flags(&container), Some((0x0100_0001, 3)));
+    }
+
+    #[test]
+    fn root_blob_is_readable_only_for_a_registered_object() {
+        let root = created(&ROOT_SIGNATURE_IIDS[0]);
+        assert!(blob(std::ptr::null()).is_none());
+        let bytes = blob(root).unwrap();
+        assert_eq!(release(root), 0);
+        assert!(blob(root).is_none());
+        assert_eq!(&*bytes, BLOB.as_slice());
     }
 
     /// Version 1.0 through the versioned entry point, with a console flag.

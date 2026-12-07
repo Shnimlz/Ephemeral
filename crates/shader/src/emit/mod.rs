@@ -131,9 +131,9 @@ pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
     SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE,
-    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_GROUP_BASE, USER_PIXEL_MASK,
+    USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -2342,9 +2342,18 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_with_depth(prim, reach, &[0x7E0C_02F0]) // v_mov_b32 v6, 0.5
+    }
+
+    fn triangle_mesh_with_depth(
+        prim: u32,
+        reach: f32,
+        depth_instructions: &[u32],
+    ) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let mut words = depth_instructions.to_vec();
+        words.extend([
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
             0x3604_0281, // v_and_b32 v2, 1, v1
@@ -2357,7 +2366,6 @@ mod tests {
             0x100A_06FF, // v_mul_f32 v5, reach / 2, v3
             y,
             0x060A_0AF3, // v_add_f32 v5, -1.0, v5
-            0x7E0C_02F0, // v_mov_b32 v6, 0.5
             0x7E0E_02F2, // v_mov_b32 v7, 1.0
             0x7E12_02FF, // v_mov_b32 v9, prim
             prim,
@@ -2366,7 +2374,7 @@ mod tests {
             0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
             0x0706_0504,
             0xBF81_0000, // s_endpgm
-        ];
+        ]);
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -2431,6 +2439,20 @@ mod tests {
                 .part(FourCC::DXIL)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn mesh_compute_exposes_the_batch_base_when_the_title_reads_the_group() {
+        let _restore = MeshComputeScope;
+        MESH_COMPUTE.set(true);
+        let depth = [
+            0x7E00_0505, // v_readfirstlane_b32 s0, v5
+            0x7E0C_0C00, // v_cvt_f32_u32 v6, s0
+        ];
+        let compute = triangle_mesh_with_depth(TRIANGLE, 4.0, &depth).unwrap();
+        assert!(compute.user_data.iter().any(|entry| {
+            entry.root == RootType::Other(USER_MESH_GROUP_BASE) && entry.dword == 0
+        }));
     }
 
     #[cfg(windows)]
@@ -3669,25 +3691,28 @@ mod barycentric_tests {
                 .find(|e| e.name == super::bary_gs::WEIGHTS)
                 .unwrap();
             assert_eq!(weight.index, mode);
+            assert_eq!((weight.col, weight.cols), (0, 2));
             validate(&shader);
         }
     }
 
     #[test]
     fn geometry_fallback_reclaims_unused_pixel_registers() {
-        let mut inputs = vec![element("TEXCOORD", 0, 0)];
-        inputs.extend((1..32).map(|row| element(&format!("UNUSED{row}"), 0, row)));
         let [e0, e1] = exp_mrt0(2);
         let words = [0xC808_0000, e0, e1, 0xBF81_0000];
-        super::lower::TEST_BARYCENTRICS.set(Some(false));
-        let shader = pixel_with_inputs(&words, PERSP_CENTER, &inputs);
-        super::lower::TEST_BARYCENTRICS.set(None);
-        let shader = shader.unwrap();
-        let (_, inputs) = parts(&shader);
-        assert!(inputs.iter().all(|e| !e.name.starts_with("UNUSED")));
-        assert!(inputs.iter().all(|e| e.row.is_none_or(|row| row < 32)));
-        assert!(super::needs_barycentric_gs(&shader.dxil).unwrap());
-        validate(&shader);
+        for rows in [4, 32] {
+            let mut inputs = vec![element("TEXCOORD", 0, 0)];
+            inputs.extend((1..rows).map(|row| element(&format!("UNUSED{row}"), 0, row)));
+            super::lower::TEST_BARYCENTRICS.set(Some(false));
+            let shader = pixel_with_inputs(&words, PERSP_CENTER, &inputs);
+            super::lower::TEST_BARYCENTRICS.set(None);
+            let shader = shader.unwrap();
+            let (_, inputs) = parts(&shader);
+            assert!(inputs.iter().all(|e| !e.name.starts_with("UNUSED")));
+            assert!(inputs.iter().all(|e| e.row.is_none_or(|row| row < 32)));
+            assert!(super::needs_barycentric_gs(&shader.dxil).unwrap());
+            validate(&shader);
+        }
     }
 
     #[test]

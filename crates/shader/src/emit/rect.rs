@@ -189,7 +189,12 @@ fn geometry(
     for e in ps_inputs.iter().filter(|e| synthetic(e)) {
         let id = outputs.len();
         let interp = if e.name == WEIGHTS {
-            weights.push(id);
+            let first = match e.cols {
+                2 if e.comp == 9 => 1, // I, J
+                3 if e.comp == 9 => 0, // older fallback shaders: K, I, J
+                _ => return Err(unsupported("invalid barycentric weight signature")),
+            };
+            weights.push((id, first));
             2
         } else if let Some((corner, column, source)) = corner_source(&e.name) {
             let source = match_source(&s.inputs, e, source, column)?;
@@ -278,11 +283,20 @@ fn geometry(
         );
     }
 
-    let (zero, one) = (s.m.f32(0), s.m.f32(1f32.to_bits()));
-    let basis = [0, 1, 2].map(|col| {
-        let values = [0, 1, 2].map(|vertex| if vertex == col { one } else { zero });
-        primitive_vertices(&mut s, rectangle_corners.as_deref(), values, true)
-    });
+    let mut basis = Vec::new();
+    let first_basis = weights.iter().map(|&(_, first)| first).min().unwrap_or(3);
+    if first_basis < 3 {
+        let (zero, one) = (s.m.f32(0), s.m.f32(1f32.to_bits()));
+        for col in first_basis..3 {
+            let values = [0, 1, 2].map(|vertex| if vertex == col { one } else { zero });
+            basis.push(primitive_vertices(
+                &mut s,
+                rectangle_corners.as_deref(),
+                values,
+                true,
+            ));
+        }
+    }
 
     // The rectangle's number: the triangle's, three vertices a rectangle.
     let mut number = None;
@@ -304,8 +318,8 @@ fn geometry(
         for &(id, source, column, corner) in &flat {
             store(&mut s, id, 0, corners[source][column][corner]);
         }
-        for &id in &weights {
-            for (col, values) in basis.iter().enumerate() {
+        for &(id, first) in &weights {
+            for (col, values) in basis[first - first_basis..].iter().enumerate() {
                 store(&mut s, id, col as u8, values[vertex]);
             }
         }
@@ -452,6 +466,32 @@ mod tests {
             v.validate(&mut gs.clone()).unwrap();
             let plain = build(outputs(), &[]).unwrap();
             v.validate(&mut plain.clone()).unwrap();
+        }
+    }
+
+    #[test]
+    fn barycentric_geometry_exports_only_the_pixel_inputs() {
+        let mut coord = element("TEXCOORD", 0, 0, 9, 1, 1);
+        coord.col = 2;
+        let weights = element(WEIGHTS, 2, 0, 9, 30, 2);
+        let wanted = [coord, weights];
+        for rectangle in [false, true] {
+            let gs = geometry(outputs(), &wanted, rectangle).unwrap();
+            let output = sig_of(&gs, FourCC::OSG1).unwrap();
+            let coord = output.iter().find(|e| e.name == "TEXCOORD").unwrap();
+            assert_eq!(
+                (coord.index, coord.row, coord.col, coord.cols),
+                (0, Some(1), 2, 1)
+            );
+            assert_eq!(output.iter().filter(|e| e.name == "TEXCOORD").count(), 1);
+            let weights = output.iter().find(|e| e.name == WEIGHTS).unwrap();
+            assert_eq!((weights.row, weights.col, weights.cols), (Some(30), 0, 2));
+            #[cfg(windows)]
+            if let Ok(mut validator) = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref(),
+            ) {
+                validator.validate(&mut gs.clone()).unwrap();
+            }
         }
     }
 

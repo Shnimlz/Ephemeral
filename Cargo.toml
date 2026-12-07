@@ -52,12 +52,10 @@ ephemeral-gpu = { path = "crates/gpu" }
 ephemeral-shader = { path = "crates/shader" }
 ephemeral-formats = { path = "crates/formats" }
 ephemeral-pipeline = { path = "crates/pipeline" }
-ephemeral-game = { path = "crates/game" }
 
 # External crates
 anyhow = "1.0.104"
 thiserror = "2.0.21"
-clap = { version = "4.6.9", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -70,7 +68,6 @@ blake3 = { version = "1.8.7", features = ["pure"] }
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
-walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

@@ -45,7 +45,11 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
+#ifdef MESH_OUTPUT
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#else
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#endif
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -56,6 +60,12 @@ cbuffer Record : register(b0) {
     // run is left empty and costs nothing.
     uint has_count;
     uint count_offset;
+#ifdef MESH_OUTPUT
+    uint mesh_capacity;
+    uint mesh_vertices;
+    uint mesh_batches;
+    uint trace_cap;
+#endif
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
@@ -157,7 +167,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // (`rest`).
         // Only the group's own records are walked (one, clamped alone).
         uint before;
-        budget.InterlockedOr(0, 0, before);
+        budget.InterlockedOr(0, 0u, before);
         [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
@@ -203,6 +213,32 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
     }
+#ifdef MESH_OUTPUT
+    // Every output slot is consumed. Write empty arguments for slots
+    // beyond the count so a recycled buffer cannot repeat earlier work.
+    if (id.x < records) {
+        uint requested = 0;
+        if (active && fits[gi] != 0) requested = groups.x;
+        uint submitted = min(requested, mesh_capacity * mesh_batches);
+        if (trace_cap && requested > submitted) {
+            uint ignored;
+            budget.InterlockedAdd(20, 1u, ignored);
+            budget.InterlockedAdd(24, requested - submitted, ignored);
+        }
+        if (trace_cap && submitted > mesh_capacity) {
+            uint ignored;
+            budget.InterlockedAdd(28, submitted - mesh_capacity, ignored);
+        }
+        uint at = id.x * mesh_batches * 32;
+        for (uint batch = 0; batch < mesh_batches; batch++) {
+            uint x = min(submitted, mesh_capacity);
+            dst_args.Store3(at, uint3(x, 1, 1));
+            dst_args.Store4(at + 16, uint4(x * mesh_vertices, 1, 0, 0));
+            at += 32;
+            submitted -= x;
+        }
+    }
+#else
     if (!active) {
         return;
     }
@@ -224,6 +260,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
         }
     }
+#endif
 }
 "#;
 
@@ -373,125 +410,74 @@ pub(crate) fn bound(
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
-// Convert bounded mesh records on the GPU, since preceding shaders can
-// produce both the records and the count.
-const MESH_ARGUMENTS: &str = r#"
-#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
-cbuffer C : register(b0) {
-    uint stride; uint records; uint cap; uint vertices;
-    uint has_count; uint count_offset; uint trace_cap;
-};
-ByteAddressBuffer args : register(t0);
-ByteAddressBuffer count_args : register(t1);
-RWByteAddressBuffer output_args : register(u0);
-RWByteAddressBuffer budget_notes : register(u1);
-[RootSignature(RS)] [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= records) return;
-    uint n = records;
-    if (has_count) n = min(n, count_args.Load(count_offset));
-    uint requested = id.x < n ? args.Load(id.x * stride) : 0;
-    uint x = min(requested, cap);
-    if (trace_cap && requested > x) {
-        uint ignored;
-        budget_notes.InterlockedAdd(20, 1, ignored);
-        budget_notes.InterlockedAdd(24, requested - x, ignored);
-    }
-    output_args.Store3(id.x * 32, uint3(x, 1, 1));
-    output_args.Store4(id.x * 32 + 16, uint4(x * vertices, 1, 0, 0));
-}
-"#;
-
 pub(crate) fn mesh_cap_trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && crate::switch::on("EPHEMERAL_MESH_CAP_TRACE")
+        cfg!(feature = "diagnostics")
+            && (crate::switch::on("EPHEMERAL_MESH_CAP_TRACE") || mesh_batch_limit() > 1)
     })
 }
 
+/// Optional diagnostic batches. Each adds one dispatch/draw pair per record,
+/// so keep the CPU cost bounded even when a title slot is empty.
+pub(crate) fn mesh_batch_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if cfg!(feature = "diagnostics") {
+            std::env::var("EPHEMERAL_MESH_BATCHES")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(1)
+                .clamp(1, 16)
+        } else {
+            1
+        }
+    })
+}
+
+pub(crate) const MESH_BATCH_BYTES: u64 = 32;
+pub(crate) const MESH_DRAW_OFFSET: u64 = 16;
+
+/// Prepares one dispatch/draw pair per batch. All batches share the record's
+/// count-buffer snapshot and its charge to the list's work budget.
 pub(crate) fn mesh_arguments(
     list: &HostList,
-    bounded: &ID3D12Resource,
+    src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
-    stride: u32,
-    records: u32,
-    cap: u32,
-    vertices: u32,
+    spec: (u32, u32),
+    (cap, vertices, batches): (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     static CONVERTER: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    if records.div_ceil(64) > 65_535 || records > u32::MAX / 32 {
+    let (stride, records) = spec;
+    let bytes = u64::from(records) * u64::from(batches) * MESH_BATCH_BYTES;
+    if records.div_ceil(64) > 65_535 || bytes > u64::from(u32::MAX) {
         return None;
     }
     let host = host()?;
     let p = CONVERTER
         .get_or_init(|| {
-            make_from(&host.device, MESH_ARGUMENTS)
+            make_mesh_arguments(&host.device)
                 .inspect_err(|error| tracing::warn!(%error, "mesh indirect converter failed"))
                 .ok()
         })
         .as_ref()?;
-    let output = list.mesh_scratch(true, u64::from(records) * 32)?;
-    let count_offset = u32::try_from(count.map_or(0, |(_, offset)| offset)).ok()?;
-    let trace = mesh_cap_trace();
+    let output = list.mesh_scratch(true, bytes)?;
     let budget = list.budget()?;
-    let constants = [
-        stride,
-        records,
-        cap,
-        vertices,
-        u32::from(count.is_some()),
-        count_offset,
-        u32::from(trace),
-    ];
-    let l = &list.list;
-    use crate::host::transition;
-    const IA: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    const SRV: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    // SAFETY: live resources and an open list. The scratch output enters UAV
-    // state by promotion from COMMON and is transitioned before execution.
-    unsafe {
-        l.ResourceBarrier(&[transition(bounded, IA, SRV)]);
-        record_mesh_arguments(
-            p,
-            l,
-            bounded,
-            count.map_or(bounded, |(buffer, _)| buffer),
-            &output,
-            budget,
-            constants,
-        );
-        l.ResourceBarrier(&[
-            transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, IA),
-            transition(bounded, SRV, IA),
-        ]);
-        if trace {
-            l.ResourceBarrier(&[uav_barrier()]);
-        }
-    }
-    Some(output)
+    record_arguments(
+        p,
+        &list.list,
+        (&output, D3D12_RESOURCE_STATE_COMMON),
+        budget,
+        src,
+        count,
+        (10, stride, records),
+        ArgumentOutput::Mesh([cap, vertices, batches, u32::from(mesh_cap_trace())]),
+    )
+    .then_some(output)
 }
 
-/// Records the converter with shader-readable inputs and a writable UAV.
-unsafe fn record_mesh_arguments(
-    p: &Clamp,
-    l: &ID3D12GraphicsCommandList,
-    bounded: &ID3D12Resource,
-    count_buffer: &ID3D12Resource,
-    output: &ID3D12Resource,
-    budget: u64,
-    constants: [u32; 7],
-) {
-    // SAFETY: the caller supplies a recording list and live buffers.
-    unsafe {
-        l.SetComputeRootSignature(&p.root);
-        l.SetPipelineState(&p.pso);
-        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, bounded.GetGPUVirtualAddress());
-        l.SetComputeRootShaderResourceView(2, count_buffer.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.Dispatch(constants[1].div_ceil(64), 1, 1);
-    }
+fn make_mesh_arguments(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    make_from(device, &format!("#define MESH_OUTPUT 1\n{SOURCE}"))
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -554,12 +540,40 @@ fn clamp_into(
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_arguments(
+        c,
+        l,
+        dst,
+        budget,
+        src,
+        count,
+        spec,
+        ArgumentOutput::Clamped { ahead },
+    )
+}
+
+enum ArgumentOutput {
+    Clamped { ahead: bool },
+    Mesh([u32; 4]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_arguments(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
-    ahead: bool,
+    output: ArgumentOutput,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -604,14 +618,28 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [
+    let mut constants = [
         kind,
         stride,
         records,
         args_offset,
-        has_count | (u32::from(ahead) << 1),
+        has_count,
         count_offset,
+        0,
+        0,
+        0,
+        0,
     ];
+    let constants = match output {
+        ArgumentOutput::Clamped { ahead } => {
+            constants[4] |= u32::from(ahead) << 1;
+            &constants[..6]
+        }
+        ArgumentOutput::Mesh(values) => {
+            constants[6..].copy_from_slice(&values);
+            &constants[..]
+        }
+    };
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -646,7 +674,7 @@ fn record_clamp_as(
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -728,12 +756,20 @@ pub(crate) fn batch_for(
 }
 
 pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    uav_barrier_for(None)
+}
+
+pub(crate) fn uav_barrier_for(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
+                pResource: resource.map_or(std::mem::ManuallyDrop::new(None), |r| {
+                    // SAFETY: `r` is a borrowed live `ID3D12Resource` retained by the list/host,
+                    // and `ManuallyDrop` ensures it is never released by this barrier.
+                    unsafe { std::mem::transmute_copy(r) }
+                }),
             }),
         },
     }
@@ -960,14 +996,14 @@ void main() {
     }
 
     #[test]
-    fn mesh_converter_honors_count_and_scratch_limit() {
+    fn mesh_converter_batches_active_records_in_order_within_the_scratch_limit() {
         let mut h = WarpHarness::on(false).expect("D3D12 hardware adapter");
-        let converter = make_from(&h.device, MESH_ARGUMENTS).unwrap();
+        let converter = make_mesh_arguments(&h.device).unwrap();
         let (args, arg_data, _) = h.shared_buffer(36);
         let (count, count_data, _) = h.shared_buffer(8);
-        let (result, result_data, _) = h.shared_buffer(96);
-        let (_budget, budget_data, budget_gpu) = h.shared_buffer(28);
-        // SAFETY: CPU-mapped buffers sized for three input and output records.
+        let (result_buffer, result_data, _) = h.shared_buffer(192);
+        let (_budget, budget_data, budget_gpu) = h.shared_buffer(32);
+        // SAFETY: CPU-mapped buffers sized for three input records and six batches.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 [9_u32, 1, 1, 2, 1, 1, 5, 1, 1].as_ptr(),
@@ -975,33 +1011,65 @@ void main() {
                 9,
             );
             count_data.cast::<u32>().add(1).write(2);
-            budget_data.cast::<u32>().add(5).write(0);
-            budget_data.cast::<u32>().add(6).write(0);
-            record_mesh_arguments(
-                &converter,
-                &h.list,
-                &args,
-                &count,
-                &result,
-                budget_gpu,
-                [12, 3, 4, 96, 1, 4, 1],
-            );
+            budget_data.cast::<u32>().write_bytes(0, 8);
+        }
+        assert!(record_arguments(
+            &converter,
+            &h.list,
+            (&result_buffer, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&args, 0),
+            Some((&count, 4)),
+            (10, 12, 3),
+            ArgumentOutput::Mesh([4, 96, 2, 1]),
+        ));
+        // SAFETY: the list is recording and the result is in INDIRECT_ARGUMENT.
+        unsafe {
+            h.list.ResourceBarrier(&[transition(
+                &result_buffer,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
         }
         h.submit_and_wait();
-        // SAFETY: the fence completed and the mapped result is 96 bytes long.
-        let result = unsafe { std::slice::from_raw_parts(result_data.cast::<u32>(), 24) };
-        assert_eq!(&result[0..3], &[4, 1, 1]);
-        assert_eq!(&result[4..8], &[384, 1, 0, 0]);
-        assert_eq!(&result[8..11], &[2, 1, 1]);
-        assert_eq!(&result[12..16], &[192, 1, 0, 0]);
-        assert_eq!(&result[16..19], &[0, 1, 1]);
-        assert_eq!(&result[20..24], &[0, 1, 0, 0]);
-        // The active 9-group record loses 5 groups. The inactive record is ignored.
+        // SAFETY: the fence completed and the mapped result is 192 bytes long.
+        let result = unsafe { std::slice::from_raw_parts(result_data.cast::<u32>(), 48) };
+        for (batch, groups) in result.chunks_exact(8).zip([4, 4, 2, 0, 0, 0]) {
+            assert_eq!(&batch[..3], &[groups, 1, 1]);
+            assert_eq!(&batch[4..8], &[groups * 96, 1, 0, 0]);
+        }
+        // Charge both active records once. Batching recovers four groups and
+        // drops the ninth of the first record. The inactive record costs zero.
         assert_eq!(
-            // SAFETY: The finished submission updated two aligned dwords inside the mapped 28-byte budget buffer.
-            unsafe { std::slice::from_raw_parts(budget_data.cast::<u32>().add(5), 2) },
-            &[1, 5]
+            // SAFETY: all eight words are mapped and the submission is complete.
+            unsafe { *budget_data.cast::<[u32; 8]>() },
+            [11 * 128, 9, 11, 0, 0, 1, 1, 4]
         );
+
+        // Reuse the same destination. The first record is now refused by the
+        // list budget, and the second is past the new count.
+        // SAFETY: submission completed and these mapped buffers stay live.
+        unsafe {
+            count_data.cast::<u32>().add(1).write(1);
+            budget_data.cast::<u32>().write(1 << 27);
+        }
+        assert!(record_arguments(
+            &converter,
+            &h.list,
+            (&result_buffer, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&args, 0),
+            Some((&count, 4)),
+            (10, 12, 3),
+            ArgumentOutput::Mesh([4, 96, 2, 1]),
+        ));
+        h.submit_and_wait();
+        // SAFETY: the fence completed and all six batches fit in the mapping.
+        let reused = unsafe { std::slice::from_raw_parts(result_data.cast::<u32>(), 48) };
+        for record in reused.chunks_exact(8) {
+            assert_eq!(&record[..3], &[0, 1, 1]);
+            assert_eq!(&record[4..8], &[0, 1, 0, 0]);
+        }
     }
 
     fn compile_cs(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {

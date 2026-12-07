@@ -349,13 +349,9 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// object `out` names and draws with it. Native compute descriptions can be
+/// rebuilt as an FSPX container. The remaining calls log sampled descriptions
+/// and return E_NOTIMPL.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -368,6 +364,17 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
+    }
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("EPHEMERAL_NATIVE_PSO_DUMP") {
+        dump_native(SLOT, desc as usize, std::path::Path::new(&dir));
+    }
+    #[cfg(windows)]
+    if SLOT == 0x218
+        && native_compute_on()
+        && let Some(container) = native_compute(desc as usize)
+    {
+        return pipeline::create_compute_from(&container, _iid, out);
     }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
@@ -397,6 +404,140 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+#[cfg(windows)]
+fn native_compute_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_NATIVE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+/// Rebuilds the FSPX/ACCC container a 0x218 description points at. Ported
+/// from VIctory-xmem 241c79e (`victory-gpu/src/device.rs`).
+#[cfg(windows)]
+fn native_compute(desc: usize) -> Option<Vec<u8>> {
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        if at == 0 || n == 0 || n > 1 << 20 {
+            return None;
+        }
+        let mut b = vec![0u8; n];
+        crate::host::read_into(at as *const u8, &mut b).then_some(b)
+    };
+    let d = read(desc, 0x48)?;
+    let w =
+        |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8])) as usize;
+    let packet = read(w(1), w(2))?;
+    let hash = read(w(3), w(4))?;
+    let code = read(w(5), w(6))?;
+    let meta = read(w(7), w(8))?;
+    if packet.len() != 0x1c || meta.get(0..4) != Some(&0x403u32.to_le_bytes()[..]) {
+        return None;
+    }
+    let flags = root::blob(w(0) as This)
+        .as_deref()
+        .and_then(root::blob_flags)
+        .map(|(f, _)| f.to_le_bytes());
+    let mut pieces: Vec<(u32, &[u8])> = vec![(0, &packet), (1, &hash), (6, &code), (7, &meta)];
+    if let Some(f) = &flags {
+        pieces.push((ephemeral_shader::native::FSPX_ROOT_FLAGS, f));
+    }
+    let mut fspx = vec![0u8; 0x10 + 16 * pieces.len()];
+    for (i, &(kind, bytes)) in pieces.iter().enumerate() {
+        let offset = fspx.len().next_multiple_of(16);
+        fspx.resize(offset, 0);
+        let at = 0x10 + 16 * i;
+        fspx[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        fspx[at + 4..at + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+        fspx[at + 8..at + 12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        fspx.extend_from_slice(bytes);
+    }
+    let size = fspx.len() as u32;
+    fspx[0..4].copy_from_slice(b"FSPX");
+    fspx[4..8].copy_from_slice(&1u32.to_le_bytes());
+    fspx[8..12].copy_from_slice(&(pieces.len() as u32).to_le_bytes());
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in code.iter().chain(meta.iter()).chain(packet.iter()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+    }
+    let total = 0x24 + 8 + fspx.len();
+    let mut container = Vec::with_capacity(total);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&hash.to_le_bytes());
+    container.extend_from_slice(&(!hash).to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&(total as u32).to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&0x24u32.to_le_bytes());
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&(fspx.len() as u32).to_le_bytes());
+    container.extend_from_slice(&fspx);
+    Some(container)
+}
+
+/// Writes a console pipeline description and the buffers it points at, one
+/// directory per distinct description. Ported from VIctory-xmem 241c79e
+/// (`victory-gpu/src/device.rs`).
+#[cfg(windows)]
+fn dump_native(slot: usize, desc: usize, dir: &std::path::Path) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashSet<(usize, u64)>>> = Mutex::new(None);
+    let read = |at: usize, n: usize| -> Option<Vec<u8>> {
+        if at == 0 || n > 1 << 20 {
+            return None;
+        }
+        let mut b = vec![0u8; n];
+        crate::host::read_into(at as *const u8, &mut b).then_some(b)
+    };
+    let Some(d) = read(desc, 0x100) else {
+        return;
+    };
+    let w = |i: usize| u64::from_le_bytes(d[8 * i..8 * i + 8].try_into().unwrap_or([0; 8]));
+    let key = if slot == 0x218 {
+        w(5)
+    } else if w(5) == 0 && w(9) == 0 {
+        w(13)
+    } else {
+        w(5) ^ (w(9) << 1)
+    };
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashSet::new);
+        if seen.len() >= 16384 || !seen.insert((slot, key)) {
+            return;
+        }
+    }
+    let sub = dir.join(format!("{slot:x}_{key:016x}"));
+    let _ = std::fs::create_dir_all(&sub);
+    let _ = std::fs::write(sub.join("desc.bin"), &d);
+    if let Some(r) = read(w(0) as usize, 0x80) {
+        let _ = std::fs::write(sub.join("root.bin"), r);
+        if let Some(blob) = root::blob(w(0) as This) {
+            let _ = std::fs::write(sub.join("rts0.bin"), blob);
+        }
+    }
+    let pairs: &[usize] = if slot == 0x218 {
+        &[1, 3, 5, 7]
+    } else {
+        &[1, 3, 5, 7, 9, 11, 13, 15]
+    };
+    for &i in pairs {
+        let (at, size) = (w(i) as usize, w(i + 1) as usize);
+        if at == 0 || size == 0 || size > 1 << 20 {
+            continue;
+        }
+        if let Some(b) = read(at, size) {
+            let _ = std::fs::write(sub.join(format!("w{i}_{size:x}.bin")), b);
+        }
+    }
+    if slot == 0x218 {
+        for i in [9usize, 10] {
+            if let Some(b) = read(w(i) as usize, 0x100) {
+                let _ = std::fs::write(sub.join(format!("p{i}.bin")), b);
+            }
+        }
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is

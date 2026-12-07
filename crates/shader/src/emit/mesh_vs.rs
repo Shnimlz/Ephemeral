@@ -71,48 +71,88 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
     // stay unordered-access views (root UAVs), so nothing changes state
     // between the compute shader and the draw.
     let indices = s.root_uav_handle(SLOT_MESH_INDICES);
-    let k4 = s.m.i32(4);
-    let at = s.m.bin(b, Bin::Mul, index, k4);
-    let (one, align) = (s.m.i8(1), s.m.i32(4));
-    let r = s.op(
+    let k3 = s.m.i32(3);
+    let k12 = s.m.i32(12);
+    let k0 = s.m.i32(0);
+    let k1 = s.m.i32(1);
+    let tri = s.m.bin(b, Bin::UDiv, index, k3);
+    let corner = s.m.bin(b, Bin::URem, index, k3);
+    let tri_at = s.m.bin(b, Bin::Mul, tri, k12);
+    let align = s.m.i32(4);
+    let mask3 = s.m.i8(7);
+    let tri_r = s.op(
         b,
         "rawBufferLoad.f32",
         Attr::ReadOnly,
         res,
         139,
-        &[indices, at, iu, one, align],
+        &[indices, tri_at, iu, mask3, align],
     );
-    let r = s.m.extract(b, r, 0);
-    let vertex = s.m.cast(b, Cast::Bitcast, r, i32t);
+    let r0 = s.m.extract(b, tri_r, 0);
+    let r1 = s.m.extract(b, tri_r, 1);
+    let r2 = s.m.extract(b, tri_r, 2);
+    let i0 = s.m.cast(b, Cast::Bitcast, r0, i32t);
+    let i1 = s.m.cast(b, Cast::Bitcast, r1, i32t);
+    let i2 = s.m.cast(b, Cast::Bitcast, r2, i32t);
+    let d01 = s.m.cmp(b, super::bitcode::pred::EQ, i0, i1);
+    let d12 = s.m.cmp(b, super::bitcode::pred::EQ, i1, i2);
+    let d02 = s.m.cmp(b, super::bitcode::pred::EQ, i0, i2);
+    let d12_02 = s.m.bin(b, Bin::Or, d12, d02);
+    let is_deg = s.m.bin(b, Bin::Or, d01, d12_02);
+    let deg = s.m.new_block();
+    let live = s.m.new_block();
+    s.m.terminate(b, Term::CondBr(is_deg, deg, live));
+
+    // Unused/degenerate meshlet primitives skip all vertex attribute loads
+    // and emit quiet NaN in `SV_Position` so the rasterizer culls them.
+    let fqnan = s.m.f32(0x7fc0_0000);
+    let izero = s.m.i32(0);
+    for (id, e) in outputs.iter().enumerate() {
+        for col in 0..e.cols {
+            let (name, v) = if e.comp == 9 {
+                ("storeOutput.f32", fqnan)
+            } else {
+                ("storeOutput.i32", izero)
+            };
+            let args = [s.m.i32(id as u32), k0, s.m.i8(col), v];
+            s.op(deg, name, Attr::NoUnwind, void, 5, &args);
+        }
+    }
+    s.m.terminate(deg, Term::Ret);
+
+    let c0 = s.m.cmp(live, super::bitcode::pred::EQ, corner, k0);
+    let c1 = s.m.cmp(live, super::bitcode::pred::EQ, corner, k1);
+    let v12 = s.m.select(live, c1, i1, i2);
+    let vertex = s.m.select(live, c0, i0, v12);
     let stride = s.m.i32(vertex_dwords * 4);
-    let base = s.m.bin(b, Bin::Mul, vertex, stride);
+    let base = s.m.bin(live, Bin::Mul, vertex, stride);
     let vertices = s.root_uav_handle(SLOT_MESH_VERTICES);
     for (id, e) in outputs.iter().enumerate() {
         let row = e.row.expect("checked above");
+        let dword = row * 4 + u32::from(e.col);
+        let offset = s.m.i32(dword * 4);
+        let at = s.m.bin(live, Bin::Add, base, offset);
+        let mask = s.m.i8(((1u8 << e.cols) - 1) & 0xf);
+        let r = s.op(
+            live,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[vertices, at, iu, mask, align],
+        );
         for col in 0..e.cols {
-            let dword = row * 4 + u32::from(e.col) + u32::from(col);
-            let offset = s.m.i32(dword * 4);
-            let at = s.m.bin(b, Bin::Add, base, offset);
-            let (one, align) = (s.m.i8(1), s.m.i32(4));
-            let r = s.op(
-                b,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[vertices, at, iu, one, align],
-            );
-            let f = s.m.extract(b, r, 0);
+            let f = s.m.extract(live, r, u32::from(col));
             let (name, v) = if e.comp == 9 {
                 ("storeOutput.f32", f)
             } else {
-                ("storeOutput.i32", s.m.cast(b, Cast::Bitcast, f, i32t))
+                ("storeOutput.i32", s.m.cast(live, Cast::Bitcast, f, i32t))
             };
-            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), v];
-            s.op(b, name, Attr::NoUnwind, void, 5, &args);
+            let args = [s.m.i32(id as u32), k0, s.m.i8(col), v];
+            s.op(live, name, Attr::NoUnwind, void, 5, &args);
         }
     }
-    s.m.terminate(b, Term::Ret);
+    s.m.terminate(live, Term::Ret);
     Ok(s.finish())
 }
 

@@ -575,6 +575,14 @@ fn ray_programs_are_known_by_name() {
 /// `EPHEMERAL_ACTIVATE_RAYS=1`. The reflections' trace runs unless `EPHEMERAL_RT_REFLECT=0`.
 #[cfg(windows)]
 pub(crate) fn skips_rt_skin(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    ray_only_skipped(pipeline(this).rt_only)
+}
+
+#[cfg(windows)]
+fn ray_only_skipped(rt_only: RayOnly) -> bool {
     fn off(switch: &str) -> bool {
         ephemeral_shader::emit::rt_miss()
             && std::env::var_os("EPHEMERAL_BVH_BUILDER").is_none_or(|v| v != "1")
@@ -588,10 +596,7 @@ pub(crate) fn skips_rt_skin(this: This) -> bool {
     static REFLECT: OnceLock<bool> = OnceLock::new();
     static SHADOW: OnceLock<bool> = OnceLock::new();
     static WATER: OnceLock<bool> = OnceLock::new();
-    if this.is_null() {
-        return false;
-    }
-    match pipeline(this).rt_only {
+    match rt_only {
         RayOnly::No => false,
         RayOnly::Skin => *SKIN.get_or_init(|| off("EPHEMERAL_RT_SKIN")),
         // The hair's geometry is also what the sun's shadow mask reads for the tiles with hair
@@ -1102,11 +1107,20 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
+    let rt_only = shaders
+        .iter()
+        .filter(|s| s.stage == "compute")
+        .map(|s| for_rays(&s.container))
+        .find(|k| *k != RayOnly::No)
+        .unwrap_or(RayOnly::No);
+    #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
-    make::early(&host);
+    if !ray_only_skipped(rt_only) {
+        make::early(&host);
+    }
     #[cfg(windows)]
     let builder = of_builder(&shaders);
     #[cfg(windows)]
@@ -1126,12 +1140,7 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         #[cfg(windows)]
-        rt_only: shaders
-            .iter()
-            .filter(|s| s.stage == "compute")
-            .map(|s| for_rays(&s.container))
-            .find(|k| *k != RayOnly::No)
-            .unwrap_or(RayOnly::No),
+        rt_only,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1158,6 +1167,21 @@ pub(crate) extern "system" fn create_graphics(
         iid,
         out,
     )
+}
+
+/// A native compute pipeline from its reconstruction (device method 0x218).
+/// Ported from VIctory-xmem 241c79e (`victory-gpu/src/pipeline.rs`).
+#[cfg(windows)]
+pub(crate) fn create_compute_from(container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
+    let stage = shader("compute", container);
+    // Use the same translation and cache as the pipeline worker.
+    if !matches!(
+        std::panic::catch_unwind(|| stage.translated().is_some()),
+        Ok(true)
+    ) {
+        return object::E_NOTIMPL;
+    }
+    hand_out(vec![stage], None, iid, out)
 }
 
 /// Device method.

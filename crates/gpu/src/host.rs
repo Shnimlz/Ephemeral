@@ -60,6 +60,8 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
 }
 
+pub(crate) const SHARED_MESH_BYTES: u64 = 32 << 20;
+
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
 // free-threaded; the event handle is only waited on under `submitted`.
 unsafe impl Send for Host {}
@@ -1373,6 +1375,34 @@ fn create() -> windows::core::Result<Host> {
 }
 
 impl Host {
+    /// Four rotating geometry slots for the graphics queue so consecutive
+    /// mesh-as-compute draws can overlap without global UAV pipeline stalls.
+    pub(crate) fn shared_mesh_geometry_ring(&self) -> Option<&'static [ID3D12Resource; 4]> {
+        static GEOMETRY: OnceLock<Option<[ID3D12Resource; 4]>> = OnceLock::new();
+        GEOMETRY
+            .get_or_init(|| {
+                let mut ring: Vec<ID3D12Resource> = Vec::with_capacity(4);
+                for i in 0..4 {
+                    let buffer = self.uav_buffer(SHARED_MESH_BYTES)?;
+                    name(&buffer, || format!("shared mesh fallback geometry {i}"));
+                    ring.push(buffer);
+                }
+                tracing::info!(
+                    slots = 4,
+                    slot_mib = SHARED_MESH_BYTES >> 20,
+                    "shared mesh fallback geometry ring allocated"
+                );
+                ring.try_into().ok()
+            })
+            .as_ref()
+    }
+
+    /// One geometry slot for the graphics queue (the first ring slot).
+    #[cfg(test)]
+    pub(crate) fn shared_mesh_geometry(&self) -> Option<&'static ID3D12Resource> {
+        self.shared_mesh_geometry_ring().map(|ring| &ring[0])
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -1407,6 +1437,16 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mesh_geometry_is_shared_and_bounded() {
+        let host = super::host().expect("D3D12 adapter");
+        let first = host.shared_mesh_geometry().expect("mesh geometry");
+        let second = host.shared_mesh_geometry().expect("same mesh geometry");
+        assert!(std::ptr::eq(first, second));
+        // SAFETY: the host owns the live resource.
+        assert_eq!(unsafe { first.GetDesc() }.Width, super::SHARED_MESH_BYTES);
+    }
+
     /// High residency priority for what the card writes in its own memory.
     #[test]
     fn memory_the_card_writes_is_kept_first() {
@@ -2225,8 +2265,8 @@ fn list_number(name: &str) -> Option<u32> {
 /// budget buffers, a run late).
 static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-static MESH_SCRATCH_LOSSES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static MESH_SCRATCH_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// For [`mesh_dips`]: the groups indirect mesh dispatches asked for, and the list runs whose
 /// notes were taken, since the last present; and the same of the frame before.
@@ -2983,7 +3023,7 @@ unsafe fn card_pass(
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
-/// once (`EPHEMERAL_CARD_REHASH_RUNS=1`; off by default), and not in a pass
+/// once (`EPHEMERAL_CARD_REHASH_RUNS=0` disables; on by default), and not in a pass
 /// per range sent up.
 ///
 /// These passes are ours, they run on the card before every submission's
@@ -2993,7 +3033,7 @@ unsafe fn card_pass(
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_CARD_REHASH_RUNS").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -3354,6 +3394,9 @@ struct Deferred {
     shader_spans: ShaderSpans,
     /// Declarations of shader writes in this recording so far.
     shader_marks: u64,
+    /// Diagnostic read-backs of indirect mesh fallback arguments and output.
+    #[cfg(feature = "diagnostics")]
+    mesh_probes: Vec<(ID3D12Resource, String)>,
 }
 
 /// Adds the written range `span` with `mark` to `spans`: one already there
@@ -3484,6 +3527,8 @@ impl Drop for Deferred {
         // upload go (RAZDA4A 6dcc3202).
         self.copies.clear();
         self.kept.clear();
+        #[cfg(feature = "diagnostics")]
+        self.mesh_probes.clear();
         give_held(std::mem::take(&mut self.uploads));
         if !self.texture_backs.is_empty() || !self.backs.is_empty() {
             give_read_backs(
@@ -5436,9 +5481,48 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
+#[cfg(feature = "diagnostics")]
+pub(crate) static MESH_PROBE_LOGGED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
+    #[cfg(feature = "diagnostics")]
+    {
+        let probes = std::mem::take(&mut list.deferred().mesh_probes);
+        for (buffer, label) in probes {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: a read-back buffer of 144 bytes written by this list.
+            unsafe {
+                if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+                    let mut words = [0u32; 36];
+                    std::ptr::copy_nonoverlapping(
+                        data.cast::<u32>(),
+                        words.as_mut_ptr(),
+                        words.len(),
+                    );
+                    buffer.Unmap(0, None);
+                    if words[0] > 0
+                        && MESH_PROBE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32
+                    {
+                        let verts_f32: [f32; 12] =
+                            std::array::from_fn(|i| f32::from_bits(words[8 + i]));
+                        tracing::info!(
+                            %label,
+                            dispatch = ?&words[0..3],
+                            draw = ?&words[4..8],
+                            verts_u32 = ?&words[8..20],
+                            ?verts_f32,
+                            indices = ?&words[20..32],
+                            g1_idx = ?&words[32..36],
+                            "mesh fallback probe"
+                        );
+                    }
+                }
+            }
+        }
+    }
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
@@ -9473,6 +9557,11 @@ impl HostList {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn defer_mesh_probe(&self, buffer: ID3D12Resource, label: String) {
+        self.deferred().mesh_probes.push((buffer, label));
+    }
+
     /// Whether nothing recorded since the list was opened does any work:
     /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
     /// upload or resolve (they defer a step or move a texture's state), no
@@ -9830,7 +9919,7 @@ impl HostList {
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
             // asked for, the groups asked in all; the records refused, the
-            // largest cost; and the records and groups cut by mesh scratch.
+            // largest cost; mesh records and groups cut, and groups kept by batching.
             // With the card's copy, these are
             // the list's end copied them here): taken, then zeroed.
             let notes = Box::new(move || unsafe {
@@ -9847,14 +9936,14 @@ impl HostList {
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
                 if crate::indirect::mesh_cap_trace() {
-                    for (counter, word) in MESH_SCRATCH_LOSSES.iter().zip(5..7) {
+                    for (counter, word) in MESH_SCRATCH_COUNTS.iter().zip(5..8) {
                         counter.fetch_add(
                             u64::from(words.add(word).read_volatile()),
                             Ordering::Relaxed,
                         );
                     }
                 }
-                for k in 0..7 {
+                for k in 0..8 {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -9890,7 +9979,7 @@ impl HostList {
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros =
-            [0u64, 4, 8, 12, 16, 20, 24].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            [0u64, 4, 8, 12, 16, 20, 24, 28].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
                 Dest: at + offset,
                 Value: 0,
             });
@@ -9931,7 +10020,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 24);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 28);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -12454,15 +12543,16 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         if crate::indirect::mesh_cap_trace() {
-            let [records, groups] = MESH_SCRATCH_LOSSES
+            let [records, groups, batched_groups] = MESH_SCRATCH_COUNTS
                 .each_ref()
                 .map(|n| n.swap(0, Ordering::Relaxed));
-            if records > 0 {
+            if records > 0 || batched_groups > 0 {
                 tracing::info!(
                     records,
                     groups,
+                    batched_groups,
                     frames,
-                    "indirect mesh groups cut by the scratch capacity"
+                    "indirect mesh groups cut or batched by the scratch capacity"
                 );
             }
         }

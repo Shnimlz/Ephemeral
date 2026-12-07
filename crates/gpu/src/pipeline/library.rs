@@ -878,6 +878,12 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     if *ALL.get_or_init(|| std::env::var_os("EPHEMERAL_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
+    was_used(key)
+}
+
+/// Whether the title has requested this pipeline, independent of the
+/// override that starts every pipeline at creation.
+pub(crate) fn was_used(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
