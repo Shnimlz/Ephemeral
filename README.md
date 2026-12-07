@@ -1,48 +1,49 @@
+**English** | [Español](README-ES.md)
+
 # Ephemeral
 
-Proyecto en Rust para investigar un runtime de Xbox Series en PC. El objetivo inicial es ejecutar de forma nativa en Windows con D3D12. VIctory-xmem y victory-low-end son las fuentes de código de referencia. Gaby aporta mediciones del arranque y un catálogo local de shaders.
+A Rust project for researching an Xbox Series runtime on PC. The initial target is native execution on Windows with D3D12 (also tested on Linux via Wine + VKD3D-Proton). `VIctory-xmem` and `victory-low-end` are the reference codebases. Gaby provides boot measurements and a local shader catalog.
 
-La aplicación se llama **Ephemeral** y su ejecutable es `Ephemeral`. Incluye un inspector PE32+ x64 propio, una sonda D3D12 y lectura del catálogo. El comando `play` ejecuta el título en el proceso de Ephemeral con el motor Rust integrado. Usa una carpeta local del juego ya extraída y ejecuta con la red aislada.
+The application is named **Ephemeral** and its executable is `Ephemeral`. It includes a custom PE32+ x64 inspector, a D3D12 probe, and catalog inspection. The `play` command runs the title inside the Ephemeral process using the integrated Rust engine. It uses a pre-extracted local game folder and runs with isolated networking.
 
-## Usar
+## Usage
 
-Para una primera corrida, sigue la [guía de arranque en Windows y Linux](docs/primer-arranque.md). Incluye la configuración probada en la RX 5500M, cómo preparar una sesión desde cero y cómo reconocer la transición 3D en el registro.
+For a first run, follow the [Windows and Linux boot guide](docs/en/first-run.md). It includes the configuration tested on an RX 5500M, how to prepare a session from scratch, and how to recognize the 3D transition in the log.
 
-Compila con Rust estable y Cargo desde la raíz del proyecto.
+Build with stable Rust and Cargo from the project root:
 
 ```text
 cargo build --release
-cargo run --release -- catalog inspect <directorio>
-cargo run --release -- catalog verify <directorio>
+cargo run --release -- catalog inspect <directory>
+cargo run --release -- catalog verify <directory>
 cargo run --release -- image inspect <exe>
 cargo run --release -- image stage <exe>
 cargo run --release -- image prepare <exe>
 cargo run --release -- image link-check <exe>
 cargo run --release -- backend probe
 cargo run --release -- backend copy-test
-cargo run --release -- play <exe-del-juego>
+cargo run --release -- play <game-exe>
 cargo run --release -- memory xmem-layout 1024 0x0c000000
 cargo run --release -- memory copy-capacity 65280 65536
 ```
 
-`inspect` lee los índices principal y de biblioteca y resume sus etapas, la ruta mesh por compute y la emulación wave64. `verify` comprueba además que cada módulo existe y que sus bytes empiezan por una cabecera SPIR-V con un tamaño alineado a palabra. La compilación y la validación del programa completo pertenecen al backend.
+`inspect` reads the main and library indices and summarizes their stages, the compute mesh fallback path, and wave64 emulation. `verify` also checks that every module exists and that its bytes start with a SPIR-V header with a word-aligned size. Full program compilation and validation belong to the backend.
 
-Los comandos `catalog` inspeccionan un catálogo SPIR-V externo. `play` traduce shaders a DXIL y mantiene su propia caché. Consulta el [arranque desde una copia nueva](docs/primer-arranque.md) para Windows y Wine.
+The `catalog` commands inspect an external SPIR-V catalog. `play` translates shaders to DXIL on the fly and maintains its own cache. See [booting from a fresh copy](docs/en/first-run.md) for Windows and Wine setup.
 
-En Windows, Cargo genera `target/release/Ephemeral.exe`. La sonda D3D12 comprueba el nivel 12_0 en el adaptador predeterminado. Las tablas BCPack pueden indicarse con `EPHEMERAL_BCPACK_TABLES` desde una ubicación local externa; la compilación no las incorpora.
+On Windows, Cargo outputs `target/release/Ephemeral.exe`. The D3D12 probe checks feature level `12_0` on the default adapter. BCPack tables can be pointed to with `EPHEMERAL_BCPACK_TABLES` from an external local path; the build does not embed them.
 
-`image stage` coloca cabeceras y secciones en sus desplazamientos virtuales y deja a cero los bytes sin respaldo de archivo. Acepta imágenes de hasta 512 MiB. Esta fase prepara un búfer de datos. Con `image prepare`, Ephemeral aplica las reubicaciones DIR64 a una base de prueba y enumera los imports con sus posiciones en la IAT. El resultado sigue en un búfer local. También inspecciona la plantilla TLS y sus callbacks. En Windows, `image link-check` resuelve imports del sistema y enlaza la IAT en memoria únicamente si todos los imports se resuelven. La ruta de diagnóstico inspecciona esos datos por separado. La ruta `play` usa el cargador, el enlace de shims y el arranque de hilo del motor integrado.
+`image stage` places headers and sections at their virtual offsets and zero-fills bytes without file backing, accepting images up to 512 MiB into a data buffer. With `image prepare`, Ephemeral applies DIR64 relocations to a test base and lists imports with their IAT slots in a local buffer, also inspecting the TLS template and callbacks. On Windows, `image link-check` resolves system imports and links the IAT in memory only if all imports resolve. The diagnostic path inspects these separately; the `play` path uses the integrated engine's loader, shim linking, and thread startup.
 
-`backend copy-test` usa una cola D3D12 de copia, espera una fence y compara 4,096 bytes entre un búfer de subida y uno de lectura. Es una prueba sintética del backend propio.
+`backend copy-test` uses a D3D12 copy queue, waits on a fence, and compares 4,096 bytes between an upload buffer and a readback buffer as a synthetic backend test.
 
-[Arranque desde una copia nueva](docs/primer-arranque.md)
+## Documentation
 
-[Decisiones y evidencia de arranque](docs/arranque.md)
+- [Booting from a fresh copy](docs/en/first-run.md)
+- [Boot decisions and evidence](docs/en/boot.md)
+- [Load handoff and current status](docs/en/load-handoff.md)
+- [Local engine references](docs/en/references.md)
+- [Processes and environment variables](docs/en/variables-and-processes.md)
+- [Agent guide](AGENTS.md)
 
-[Relevo para investigar el bloqueo de carga](docs/relevo-carga.md)
-
-[Referencias locales del motor](docs/referencias.md)
-
-[Guía para agentes](AGENTS.md)
-
-Ephemeral se distribuye bajo [GPL-3.0-or-later](LICENSE).
+Ephemeral is distributed under [GPL-3.0-or-later](LICENSE).
