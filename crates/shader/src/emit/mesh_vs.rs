@@ -24,6 +24,10 @@ pub fn mesh_vertex_shader(ms: &[u8], vertex_dwords: u32) -> Result<Vec<u8>, Shad
         Some(part) => super::signature(part.data)?,
         None => Vec::new(),
     };
+    super::trace::event(
+        "mesh.vertex",
+        format_args!("stride_dwords={vertex_dwords} outputs={outputs:?}"),
+    );
     build(outputs, vertex_dwords)
 }
 
@@ -62,7 +66,8 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
     }];
     s.outputs = outputs.clone();
     let b = s.entry;
-    let (i32t, res, void) = (s.t.i32, s.t.res_ret, s.t.void);
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let res = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
     let iu = s.m.undef(i32t);
     let args = [s.m.i32(0), s.m.i32(0), s.m.i8(0), iu];
     let index = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
@@ -82,18 +87,15 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
     let mask3 = s.m.i8(7);
     let tri_r = s.op(
         b,
-        "rawBufferLoad.f32",
+        "rawBufferLoad.i32",
         Attr::ReadOnly,
         res,
         139,
         &[indices, tri_at, iu, mask3, align],
     );
-    let r0 = s.m.extract(b, tri_r, 0);
-    let r1 = s.m.extract(b, tri_r, 1);
-    let r2 = s.m.extract(b, tri_r, 2);
-    let i0 = s.m.cast(b, Cast::Bitcast, r0, i32t);
-    let i1 = s.m.cast(b, Cast::Bitcast, r1, i32t);
-    let i2 = s.m.cast(b, Cast::Bitcast, r2, i32t);
+    let i0 = s.m.extract(b, tri_r, 0);
+    let i1 = s.m.extract(b, tri_r, 1);
+    let i2 = s.m.extract(b, tri_r, 2);
     let d01 = s.m.cmp(b, super::bitcode::pred::EQ, i0, i1);
     let d12 = s.m.cmp(b, super::bitcode::pred::EQ, i1, i2);
     let d02 = s.m.cmp(b, super::bitcode::pred::EQ, i0, i2);
@@ -128,25 +130,27 @@ fn build(mut outputs: Vec<SigElement>, vertex_dwords: u32) -> Result<Vec<u8>, Sh
     let base = s.m.bin(live, Bin::Mul, vertex, stride);
     let vertices = s.root_uav_handle(SLOT_MESH_VERTICES);
     for (id, e) in outputs.iter().enumerate() {
-        let row = e.row.expect("checked above");
-        let dword = row * 4 + u32::from(e.col);
+        let dword = super::lower::mesh_vertex_dword(e, 0).expect("checked above");
         let offset = s.m.i32(dword * 4);
         let at = s.m.bin(live, Bin::Add, base, offset);
         let mask = s.m.i8(((1u8 << e.cols) - 1) & 0xf);
         let r = s.op(
             live,
-            "rawBufferLoad.f32",
+            "rawBufferLoad.i32",
             Attr::ReadOnly,
             res,
             139,
             &[vertices, at, iu, mask, align],
         );
         for col in 0..e.cols {
-            let f = s.m.extract(live, r, u32::from(col));
+            let word = s.m.extract(live, r, u32::from(col));
             let (name, v) = if e.comp == 9 {
-                ("storeOutput.f32", f)
+                (
+                    "storeOutput.f32",
+                    s.m.cast(live, Cast::Bitcast, word, s.t.f32),
+                )
             } else {
-                ("storeOutput.i32", s.m.cast(live, Cast::Bitcast, f, i32t))
+                ("storeOutput.i32", word)
             };
             let args = [s.m.i32(id as u32), k0, s.m.i8(col), v];
             s.op(live, name, Attr::NoUnwind, void, 5, &args);
@@ -173,6 +177,22 @@ mod tests {
             usage: 0,
             half: false,
         }
+    }
+
+    #[test]
+    fn mesh_scratch_keeps_packed_columns_and_sparse_rows() {
+        let position = element("SV_Position", 0, 3, 9, 0, 4);
+        let mut uv = element("TEXCOORD", 0, 0, 9, 3, 2);
+        uv.col = 2;
+        assert_eq!(
+            super::super::lower::mesh_vertex_dword(&position, 3),
+            Some(3)
+        );
+        assert_eq!(super::super::lower::mesh_vertex_dword(&uv, 0), Some(14));
+        assert_eq!(super::super::lower::mesh_vertex_dword(&uv, 1), Some(15));
+        let outputs = [position, uv];
+        assert_eq!(super::super::lower::mesh_vertex_dwords(&outputs), 16);
+        assert!(build(outputs.into(), 16).is_ok());
     }
 
     /// A position, a float interpolant and an integer one: a vertex shader

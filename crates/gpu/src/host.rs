@@ -3397,6 +3397,8 @@ struct Deferred {
     shader_marks: u64,
     /// Diagnostic read-backs of indirect mesh fallback arguments and output.
     #[cfg(feature = "diagnostics")]
+    composite_probes: Vec<(ID3D12Resource, &'static str, i32, u64)>,
+    #[cfg(feature = "diagnostics")]
     mesh_probes: Vec<(ID3D12Resource, String)>,
 }
 
@@ -3530,6 +3532,8 @@ impl Drop for Deferred {
         self.kept.clear();
         #[cfg(feature = "diagnostics")]
         self.mesh_probes.clear();
+        #[cfg(feature = "diagnostics")]
+        self.composite_probes.clear();
         give_held(std::mem::take(&mut self.uploads));
         if !self.texture_backs.is_empty() || !self.backs.is_empty() {
             give_read_backs(
@@ -5491,6 +5495,10 @@ fn read_backs(list: &HostList) {
     // ([`crate::texback`]).
     #[cfg(feature = "diagnostics")]
     {
+        for (buffer, phase, format, frame) in std::mem::take(&mut list.deferred().composite_probes)
+        {
+            crate::capture::log_composite_probe(&buffer, phase, format, frame);
+        }
         let probes = std::mem::take(&mut list.deferred().mesh_probes);
         for (buffer, label) in probes {
             let mut data = std::ptr::null_mut();
@@ -9556,6 +9564,19 @@ impl HostList {
                 started.elapsed().as_nanos() as u64,
             );
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn defer_composite_probe(
+        &self,
+        buffer: ID3D12Resource,
+        phase: &'static str,
+        format: i32,
+        frame: u64,
+    ) {
+        self.deferred()
+            .composite_probes
+            .push((buffer, phase, format, frame));
     }
 
     #[cfg(feature = "diagnostics")]

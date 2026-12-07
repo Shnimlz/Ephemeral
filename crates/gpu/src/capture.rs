@@ -1049,6 +1049,15 @@ pub(crate) fn probe(
     if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
         return None;
     }
+    probe_pixels(device, list, texture, d)
+}
+
+fn probe_pixels(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    d: D3D12_RESOURCE_DESC,
+) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: SLOT * u64::from(GRID * GRID),
@@ -1120,6 +1129,91 @@ pub(crate) fn probe(
         }
         Some(buffer)
     }
+}
+
+/// Sample a texture at the current command position, not at Present.
+pub(crate) fn composite_probe(
+    list: &crate::host::HostList,
+    resource: crate::object::This,
+    phase: &'static str,
+) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return;
+    };
+    // SAFETY: `copy` retains a live resource.
+    let desc = unsafe { copy.texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count != 1
+        || !matches!(desc.Format.0, 10 | 24 | 26 | 28)
+    {
+        return;
+    }
+    let state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    let Some((texture, before)) = list.transition(resource, state.0 as u32) else {
+        return;
+    };
+    let before = D3D12_RESOURCE_STATES(before as i32);
+    // SAFETY: the list is open and retains both textures and the readback.
+    unsafe {
+        list.list
+            .ResourceBarrier(&[crate::host::transition(texture, before, state)])
+    };
+    let buffer = probe_pixels(&host.device, &list.list, texture, desc);
+    let _ = list.transition(resource, before.0 as u32);
+    // SAFETY: restore the state the game expects for the next operation.
+    unsafe {
+        list.list
+            .ResourceBarrier(&[crate::host::transition(texture, state, before)])
+    };
+    if let Some(buffer) = buffer {
+        list.defer_composite_probe(buffer, phase, desc.Format.0, crate::frame::current());
+    }
+}
+
+pub(crate) fn log_composite_probe(buffer: &ID3D12Resource, phase: &str, format: i32, frame: u64) {
+    let mut data = std::ptr::null_mut();
+    let mut rgb = [[0.0f32; 3]; (GRID * GRID) as usize];
+    // SAFETY: the command list finished and the buffer has one SLOT per pixel.
+    unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        for (i, pixel) in rgb.iter_mut().enumerate() {
+            let at = data.cast::<u8>().add(i * SLOT as usize);
+            match format {
+                10 => {
+                    for (c, v) in pixel.iter_mut().enumerate() {
+                        *v = half(at.cast::<u16>().add(c).read_unaligned());
+                    }
+                }
+                24 => {
+                    let bits = at.cast::<u32>().read_unaligned();
+                    for (c, v) in pixel.iter_mut().enumerate() {
+                        *v = ((bits >> (10 * c)) & 1023) as f32 / 1023.0;
+                    }
+                }
+                26 => {
+                    let bits = at.cast::<u32>().read_unaligned();
+                    *pixel = [
+                        half(((bits & 0x7ff) << 4) as u16),
+                        half((((bits >> 11) & 0x7ff) << 4) as u16),
+                        half(((bits >> 22) << 5) as u16),
+                    ];
+                }
+                28 => {
+                    for (c, v) in pixel.iter_mut().enumerate() {
+                        *v = f32::from(at.add(c).read()) / 255.0;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        buffer.Unmap(0, None);
+    }
+    tracing::info!(frame, phase, format, ?rgb, "composite GPU samples");
 }
 
 /// Whether every pixel [`probe`] read is (near) black.

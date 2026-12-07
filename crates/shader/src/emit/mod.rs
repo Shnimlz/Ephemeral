@@ -107,6 +107,8 @@ mod shader;
 #[cfg(all(test, windows))]
 mod size_tests;
 mod threading;
+mod trace;
+pub use trace::{shader_trace_selected, with_shader_trace};
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -525,6 +527,34 @@ pub fn with_wide_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    with_shader_trace(container, || {
+        trace::event(
+            "translate",
+            format_args!(
+                "bytes={} mesh_compute={}",
+                container.len(),
+                MESH_COMPUTE.get()
+            ),
+        );
+        let result = translate_traced(container);
+        match &result {
+            Ok(s) => trace::event(
+                "result",
+                format_args!(
+                    "stage={:?} bytes={} half_views={:?} indexed_views={}",
+                    s.stage,
+                    s.dxil.len(),
+                    s.half_views,
+                    s.root_indexed_views.len()
+                ),
+            ),
+            Err(e) => trace::event("error", format_args!("{e}")),
+        }
+        result
+    })
+}
+
+fn translate_traced(container: &[u8]) -> Result<HostShader, ShaderError> {
     // (whether its rays are shadow rays: occluded while every ray is a miss)
     lower::intersect::OCCLUSION.set(occludes_shadow_rays(container));
     match translate_plain(container) {
@@ -577,6 +607,15 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    trace::event(
+        "container",
+        format_args!(
+            "parts={} native_part={:?} bytes={}",
+            c.parts.len(),
+            dxil.fourcc,
+            dxil.data.len()
+        ),
+    );
     let native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
@@ -589,6 +628,17 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    trace::event(
+        "native",
+        format_args!(
+            "stage={:?} code_bytes={} wave64={} vgprs={} descriptors={:?}",
+            native.stage,
+            native.code.len(),
+            native.wave64,
+            native.vgprs,
+            native.used
+        ),
+    );
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -596,6 +646,15 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    trace::event(
+        "analysis",
+        format_args!(
+            "blocks={} tracked_descriptors={} scalar_accesses={}",
+            p.blocks.len(),
+            res.descriptors.len(),
+            res.scalar.len()
+        ),
+    );
     emit(&c, &native, &p, &st, &io, &res)
 }
 
@@ -1227,6 +1286,10 @@ fn emit_program(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     let mut outputs = sig(FourCC::OSG1)?;
+    trace::event(
+        "signature.input",
+        format_args!("inputs={inputs:?} outputs={outputs:?}"),
+    );
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
@@ -1394,14 +1457,20 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    let records_end = count
+        .checked_mul(32)
+        .and_then(|len| base.checked_add(len))
+        .filter(|&end| base >= 8 && end <= part.len())
+        .ok_or(ShaderError::Malformed("signature records out of bounds"))?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = base + 32 * i;
         let name_at = u32_at(part, at + 4)? as usize;
         let name = part
             .get(name_at..)
-            .and_then(|s| s.split(|&b| b == 0).next())
-            .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
+            .filter(|_| name_at >= records_end)
+            .and_then(|s| s.iter().position(|&b| b == 0).map(|end| &s[..end]))
+            .ok_or(ShaderError::Malformed("invalid signature name"))?;
         let mask = *part
             .get(at + 24)
             .ok_or(ShaderError::Malformed("truncated"))?;
@@ -3975,5 +4044,38 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod signature_validation_tests {
+    use super::*;
+
+    #[test]
+    fn signature_validates_records_before_allocating() {
+        let mut bytes = [0; 8];
+        bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[4..].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(signature(&bytes), Err(ShaderError::Malformed(_))));
+    }
+
+    #[test]
+    fn signature_names_must_be_after_records_and_terminated() {
+        let mut bytes = vec![0; 40];
+        bytes[0] = 1;
+        bytes[4] = 8;
+        bytes[12] = 40;
+        bytes[24] = 3;
+        bytes[32] = 3;
+        bytes.extend_from_slice(b"TEXCOORD");
+        assert!(matches!(signature(&bytes), Err(ShaderError::Malformed(_))));
+        bytes.push(0);
+        let element = &signature(&bytes).unwrap()[0];
+        assert_eq!(
+            (&*element.name, element.col, element.cols),
+            ("TEXCOORD", 0, 2)
+        );
+        bytes[12] = 8;
+        assert!(matches!(signature(&bytes), Err(ShaderError::Malformed(_))));
     }
 }

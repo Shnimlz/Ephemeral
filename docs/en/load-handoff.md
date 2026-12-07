@@ -1,8 +1,39 @@
 # Ephemeral Handoff · Game Loading & Performance
 
-## Current Progress & Status · December 6, 2026 (Afternoon)
+## Status and handoff · December 7, 2026
 
-**Status.** Geometry, characters, ground, lighting, and 3D textures all render completely on RX 5500 (`Navi 14`, Wine + VKD3D-Proton, `mesh=false`). What remains is reducing frame time in dense scenes (~5,800 draws/frame) to sustain a stable **>= 10 FPS** floor.
+**Priority: restore interior materials and measure when they become available on the GPU.** Mesh fallback reaches the world and draws characters. The user still sees interior surfaces that look untextured after a long load and, in close-ups, an irregular mouth and unusually bright eyes. These are separate symptoms; no common root cause has been confirmed. The complete December 6 scene below is a historical reference, not a guarantee for current runs.
+
+### Environment and reference runs
+
+Tests ran offline from local files on RX 5500 (`Navi 14`), Wine and VKD3D-Proton `020fc9441762f67+`, with `mesh=false` and one mesh batch. The working tree is based on `e14759f` with local changes. In `local/amd-ge-live`, `Ephemeral.exe` is the control binary predating the December 7 changes; `Ephemeral-texture.exe` is the diagnostics binary selected with `PLAY_TEXTURE_DIAGNOSTICS=1`. Do not attribute differences between the binaries to a single change without an isolated test.
+
+| Local run (`local/runs/`) | Evidence and scope |
+| --- | --- |
+| `20261207-092539-adrQZ3` | Control binary: `rc=5` after 49 s, on entering the world. AMDGPU logged a `gfxhub page fault` and a graphics ring reset; VKD3D-Proton reported `VK_ERROR_DEVICE_LOST`. Last sample: 3.7 FPS and 2,814 draws/frame. The relay had submissions in flight, but was not proven to cause the fault. |
+| `20261207-093317-EivpBJ` | With the control and `EPHEMERAL_RELAY=0`, the user reported that characters were visible again, but materials were missing and facial distortion persisted. `frame-1205-ops.txt` records six `DROPPED being made` entries, the mesh depth pass `30332cf87c4e0eae` and the material compute `54bcc8478432ba15`. Depth and G-buffer dumps exist; there is no presented PNG for 1205. |
+| `20261207-101145-G6cqZ9` | Diagnostics binary, auto-start and capture requests every 20 s: `rc=124` (105 s timeout). Frame 1141 preserves the face and clothing in the G-buffer (`frame-1141-21-0xe1a523ce0-1280x720-f27.png`), with no `DROPPED being made` entries in that trace. The final telemetry sample still had 112 indirect operations dropped per frame (0.3 FPS, 890 draws/frame). These are separate observations. |
+| `20261207-105246-Hgx2RV` | Environment material trace with exposure and bloom controls off. Last sample: 0.3 FPS, 2,560 draws/frame, 47 indirect operations dropped, 28,389 textures waiting and 23,738 checks that found unmapped resources. The last two are global counters, not identified textures from an individual wall. |
+
+### Who prepares the interior textures
+
+- In `frame-1109-ops.txt` from `20261207-105246-Hgx2RV`, `PS_DeferredTextured` (`89069e131eabee03`) and `PS_DeferredTextured_AlphaClip` (`b8e4a3f98d0d271e`) consume environment materials. None of the 346 traced candidate placed-texture references had `host_copy=false` or `mapped=0/...`. This frame had no `DROPPED being made` entries. `EPHEMERAL_LIST_SLOTS` lists candidates found in tables and material data, **not** the descriptor or mip actually sampled by the shader.
+- Draw 4199 of the alpha-clip variant includes slot **77561** in its material record: 512×512 BC7 sRGB, eight mips, address `0x773b8a000`, and 352,256 of 352,256 bytes mapped. `recheck=true` means the queue will look for changed bytes after recording a complete upload; it does **not** mean that the first upload is pending or prove that the copy arrived in time. Tracing that address in a separate run (`20261207-105633-9qW0gh`) produced no events for the range. Do not assume the address identifies the same resource across runs.
+- For heap-indexed placed textures, [`draw.rs::heap_textures`](../../crates/gpu/src/draw.rs#L3131) services slots, reschedules them after mapping changes, and prepares uploads. [`texture.rs::record_upload`](../../crates/gpu/src/texture.rs#L978) records per-mip copies. The material shader consumes the view; it does not produce those copies.
+- **Character control, not an interior texture:** in `20261207-094000-gL0NGk`, `54bcc8478432ba15` declares the 1024×1024 BC7 `s0+224` (`0x644e60000`). Its mip 0 was read back from the GPU and all four dumps (1089, 1093, 1117, 1167) matched. Run `20261207-094309-tJYfmk` recorded mappings for the 22 pages in its staging span and copy commands for all 11 mips in frames 84 and 1144. The trace found no matching DirectStorage writes by backing page or virtual address. It did not identify who filled the bytes or which mip the pass actually read.
+
+**Next test:** capture the same shot **after the iris transition opens fully**, with a visibly untextured wall, floor or prop. In **one run**, identify its draw and actual material index; record the slot, view, resource, mip, and timings for mapping, reading/decoding, copying and GPU availability before the consumer runs. Save the presented image, operation trace, depth and G-buffer. Reuse the profile, backend and binary, and record FPS, draws and skipped passes. For the mouth and eyes, use a separate close-up: compare depth/G-buffer and the 16-bit facial data before changing positions or UVs.
+
+### Diagnostics and limitations
+
+- `EPHEMERAL_SHADER_TRACE` takes comma-separated 16-digit hashes as shown in `frame-*-ops.txt`. `SHADER-TRACE` logs input/output signatures (including interpolation), descriptor provenance and properties, and mesh layout. Only selected shaders bypass the persistent translation cache. The four tested hashes (`30332cf87c4e0eae,8f690b0f5dbbce02,271a87c54ac648a5,54bcc8478432ba15`) translated without errors. For the mesh/pixel pair, rows and masks match; `TEXCOORD1` and `TEXCOORD4` widen from 16 to 32 bits on both sides. This does not validate values received on the GPU.
+- Local `emit` changes share the scratch offset between compute and vertex and copy 32-bit words before reinterpreting them by attribute. The `ISG1`/`OSG1` parser also validates record bounds and name terminators. These changes have synthetic tests; there is no confirmed visual fix or evidence that these symptoms require changes to `dxbc.rs` or `dxil.rs`.
+- `EPHEMERAL_COMPOSITE_PROBE=1` samples a 4×4 grid before and after `PS_CompositeNMB`. In frame 1155 of `20261207-102953-BQwIof`, one position with scene RGB `(0, 0, 0)` and bloom RGB `(0.609, 1.203, 2.063)` left the compositor as `(0.728, 0.744, 0.754)` on a 0–1 scale, with original exposure enabled. Neither forcing gain to 1 (`20261207-102351-FN8wST`) nor zeroing just `s1+288` (`20261207-104813-iD4jTg`) removed the veil in the captured sequences. The user identifies it as the cinematic's iris-like opening: **do not use that transition to diagnose missing materials or HDR display output**. Leave `EPHEMERAL_TEST_UNITY_EXPOSURE` and `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` off.
+- The untracked local launcher accepts `EPHEMERAL_AUTO_START=1` (one A press after the first capture and an 8 s delay, configurable via `EPHEMERAL_AUTO_START_DELAY`) and `EPHEMERAL_AUTO_FRAME=20` (one capture request every 20 s, without queuing duplicates; `0` disables it). For a short material run, add `PLAY_TRACE=1 EPHEMERAL_LIST_SLOTS=89069e131eabee03,b8e4a3f98d0d271e EPHEMERAL_RELAY=0 EPHEMERAL_PIPELINE_COMPUTE_WAIT=1` to the usual launch command. Waiting reduces the chance of losing a one-time initialization dispatch but does not guarantee zero skips. `PLAY_TRACE=1` also saves `storage.tsv`. Captures, binaries and logs stay under `local/`, outside Git.
+
+## Historical reference · December 6, 2026 (Afternoon)
+
+**Result of that run.** Geometry, characters, ground, lighting, and 3D textures all rendered completely on RX 5500 (`Navi 14`, Wine + VKD3D-Proton, `mesh=false`). What remains is reducing frame time in dense scenes (~5,800 draws/frame) to sustain a stable **>= 10 FPS** floor.
 
 ### Root Cause Resolved in `mesh_as_compute` (`mesh=false`)
 
@@ -22,7 +53,7 @@
 - **DirectStorage Fairness & Allocation Trims (`larp` `a9a94f5`):** `MAX_HOL_BYPASS = 4` in [dstorage.rs](../../crates/hle/src/modules/dstorage.rs) prevents head-of-line blocking of small reads behind large staging requests and lowers worker thread priority (`THREAD_PRIORITY_BELOW_NORMAL`), plus deferred `Vec::new()` in `State::tables` ([draw.rs](../../crates/gpu/src/draw.rs)) to avoid heap allocations when no indexed/half descriptors exist.
 - **Lighting & Integer Atomics (`larp-amd` `0184c6d`, `254533d`):** `image_load` / `image_load_mip` consumed only as integers (`image_load_read_as_int`) emits `ElementType::U32` (`0x405`) + `textureLoad.i32` to avoid corrupting local shadow masks and tiled light grids, and heap-indexed buffer atomics use typed `R32_UINT` / `R32_SINT` (`0x105` / `0x104`) views when the stride table marks `VIEW_INTEGER` with stride 4 ([lower.rs](../../crates/shader/src/emit/lower.rs)).
 
-### Current Measurements & Verification
+### Reference Measurements & Verification
 
 - **9-min run (`local/runs/20261206-164640-iM668W`):** RX 5500 (`Navi 14`), Wine + VKD3D-Proton, `mesh=false`, `EPHEMERAL_MESH_BATCHES=1`, `EPHEMERAL_CARD_PASS_TIME=0`.
   - **Visual:** Full prison 3D scene in `local/runs/20261206-164640-iM668W/frames/frame-6636.png`.

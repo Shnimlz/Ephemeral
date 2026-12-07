@@ -159,6 +159,10 @@ fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> 
         }
         .map_err(|e| e.to_string())
     };
+    if ephemeral_shader::emit::shader_trace_selected(container) {
+        // A cached DXIL blob would skip every translation stage we want to see.
+        return translate(container);
+    }
     match CACHE.get() {
         Some(cache) => {
             let mut build = build();

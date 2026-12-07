@@ -5299,6 +5299,18 @@ impl State {
         crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn composite_probe_enabled(&self) -> bool {
+        use std::sync::{OnceLock, atomic::AtomicUsize};
+        static ON: OnceLock<bool> = OnceLock::new();
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        *ON.get_or_init(|| crate::switch::on("EPHEMERAL_COMPOSITE_PROBE"))
+            && COUNT.load(Ordering::Relaxed) < 24
+            && crate::capture::listed(crate::queue::presented() + 1)
+            && crate::pipeline::shaders_any(self.pipeline as This, |s| s.hash == "6318f669e4f17d65")
+            && COUNT.fetch_add(1, Ordering::Relaxed) < 24
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -5327,11 +5339,27 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            let probe = self.composite_probe_enabled();
+            #[cfg(feature = "diagnostics")]
+            if probe && let Some(Root::Table(table)) = self.roots_ref(false).get(1) {
+                for (offset, phase) in [(304, "input.scene"), (288, "input.bloom")] {
+                    if let Some(View::Shader(resource, _)) =
+                        crate::descriptor::view(table + offset * 4)
+                    {
+                        crate::capture::composite_probe(list, resource as This, phase);
+                    }
+                }
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            if probe && let Some(&resource) = self.targets.first() {
+                crate::capture::composite_probe(list, resource as This, "output.composite");
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

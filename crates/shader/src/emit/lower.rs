@@ -95,7 +95,12 @@ enum Stop {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_counted(parts, counted_in_threads(parts))
+    let counted = counted_in_threads(parts);
+    super::trace::event(
+        "lower",
+        format_args!("counted={counted} mesh_stride={}", parts.mesh_stride),
+    );
+    lower_counted(parts, counted)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -7466,6 +7471,20 @@ impl<'a> Lower<'a> {
         let Some(Operand::Scalar { code, .. }) = *data else {
             return Err("a scalar buffer load");
         };
+        // Diagnostic A/B: isolate the gain read by PS_CompositeNMB.
+        // Match its container hash (in the trace scope), instruction and operands.
+        if inst.machine.offset == 0x558
+            && count == 1
+            && code == 24
+            && *offset == 0
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && super::trace::unity_exposure()
+        {
+            super::trace::event("test.exposure", format_args!("offset=0x558 gain=1"));
+            let gain = self.s.m.i32(1.0f32.to_bits());
+            self.write(inst, Reg::S(code), gain, None);
+            return Ok(());
+        }
         let src = self
             .descriptors
             .get(&(site, false))
@@ -8565,6 +8584,10 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        super::trace::event(
+            "lower.handle",
+            format_args!("site={site:?} sampler={sampler} props={props:#x?} source={src:?}"),
+        );
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -12181,6 +12204,23 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked image")?;
+        // A/B probe: replace only the compositor's fixed s1+288 image sample.
+        if name.starts_with("image_sample")
+            && !*d16
+            && super::trace::zero_bloom()
+            && self.table_place(src) == Some((1, 288))
+            && let Operand::Vector { reg, .. } = *data
+        {
+            super::trace::event(
+                "test.bloom",
+                format_args!("offset={:#x} table=s1+288 rgb=0", inst.machine.offset),
+            );
+            let zero = self.s.m.i32(0);
+            for k in 0..dmask.count_ones() as u8 {
+                self.write(inst, Reg::V(reg + k), zero, guard);
+            }
+            return Ok(());
+        }
         let store = name.starts_with("image_store");
         let uav = store
             || self
@@ -13978,7 +14018,7 @@ impl<'a> Lower<'a> {
                 // buffer as its 32 bits.
                 // shortcut: per-primitive outputs are dropped; the host refuses
                 // the pipeline when its pixel shader reads one.
-                let dword = el.row.map(|r| r * 4 + u32::from(el.col) + u32::from(col));
+                let dword = mesh_vertex_dword(el, col);
                 if let (false, Some(dword)) = (primitive, dword) {
                     let vertex = self.mesh_thread();
                     self.mesh_vertex_store(vertex, dword, x);
@@ -14431,6 +14471,12 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+/// Scratch layout shared by the mesh export and the generated vertex shader.
+pub(super) fn mesh_vertex_dword(e: &SigElement, channel: u8) -> Option<u32> {
+    e.row
+        .map(|row| row * 4 + u32::from(e.col) + u32::from(channel))
 }
 
 pub(crate) fn mesh_vertex_dwords(outputs: &[super::container::SigElement]) -> u32 {

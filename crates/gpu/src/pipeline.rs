@@ -286,9 +286,13 @@ impl Shader {
         let (compute, layout) = emit::translate_mesh_as_compute(&self.container)
             .inspect_err(|error| tracing::warn!(%error, shader = %self.hash, "mesh compute translation failed"))
             .ok()?;
-        let vertex = emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
-            .inspect_err(|error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"))
-            .ok()?;
+        let vertex = emit::with_shader_trace(&self.container, || {
+            emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
+        })
+        .inspect_err(
+            |error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"),
+        )
+        .ok()?;
         let compute = self.mesh_stage(
             "compute",
             Translated {

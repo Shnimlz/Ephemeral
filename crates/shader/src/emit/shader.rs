@@ -993,6 +993,13 @@ impl Shader {
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
         }
+        super::trace::event(
+            "dxil.signature",
+            format_args!(
+                "stage={kind} features={features:#x} inputs={:?} outputs={:?} primitives={:?}",
+                self.inputs, self.outputs, self.prims
+            ),
+        );
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
         let osg1 = container::signature(&self.outputs, false);
