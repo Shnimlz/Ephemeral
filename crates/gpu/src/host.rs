@@ -1377,12 +1377,14 @@ fn create() -> windows::core::Result<Host> {
                 "host wave lanes"
             );
             ephemeral_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            ephemeral_shader_exp::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             ephemeral_shader::emit::set_host_amd(amd);
-            ephemeral_shader::emit::set_host_rdna(
-                amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
-            );
+            ephemeral_shader_exp::emit::set_host_amd(amd);
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            ephemeral_shader::emit::set_host_rdna(rdna);
+            ephemeral_shader_exp::emit::set_host_rdna(rdna);
         }
         let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
         let barycentrics = device
@@ -1394,6 +1396,7 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
             && o3.BarycentricsSupported.as_bool();
         ephemeral_shader::emit::set_host_barycentrics(barycentrics);
+        ephemeral_shader_exp::emit::set_host_barycentrics(barycentrics);
         tracing::info!(native = barycentrics, "host pixel barycentrics");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

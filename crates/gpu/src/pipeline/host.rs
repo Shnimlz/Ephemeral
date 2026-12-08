@@ -583,12 +583,18 @@ impl HostPipeline {
         };
         let host = host()?;
         let pixel = find("pixel");
+        let exp = crate::shader_cache::experimental();
         let needs_barycentrics = if !ephemeral_shader::emit::host_barycentrics()
             && let Some(pixel) = pixel
         {
-            ephemeral_shader::emit::needs_barycentric_gs(&pixel.translated()?.host.dxil)
-                .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature refused"))
-                .ok()?
+            let dxil = &pixel.translated()?.host.dxil;
+            if exp {
+                ephemeral_shader_exp::emit::needs_barycentric_gs(dxil).map_err(|e| e.to_string())
+            } else {
+                ephemeral_shader::emit::needs_barycentric_gs(dxil).map_err(|e| e.to_string())
+            }
+            .inspect_err(|error| tracing::warn!(%error, ?shaders, "pixel signature refused"))
+            .ok()?
         } else {
             false
         };
@@ -883,7 +889,12 @@ impl HostPipeline {
             .map(|t| t.host.dxil.as_slice());
         let mut rects = g.topology.0 == RECTANGLES;
         let geometry = if rects {
-            match ephemeral_shader::emit::rect_list_gs(vs, ps) {
+            let res = if exp {
+                ephemeral_shader_exp::emit::rect_list_gs(vs, ps).map_err(|e| e.to_string())
+            } else {
+                ephemeral_shader::emit::rect_list_gs(vs, ps).map_err(|e| e.to_string())
+            };
+            match res {
                 Ok(gs) => Some(gs),
                 Err(error) => {
                     tracing::warn!(%error, ?shaders, "no rectangle geometry stage");
@@ -901,10 +912,16 @@ impl HostPipeline {
                     shaders,
                 );
             }
+            let gs = if exp {
+                ephemeral_shader_exp::emit::barycentric_gs(vs, ps?).map_err(|e| e.to_string())
+            } else {
+                ephemeral_shader::emit::barycentric_gs(vs, ps?).map_err(|e| e.to_string())
+            };
             Some(
-                ephemeral_shader::emit::barycentric_gs(vs, ps?)
-                    .inspect_err(|error| tracing::warn!(%error, ?shaders, "triangle barycentric stage refused"))
-                    .ok()??,
+                gs.inspect_err(
+                    |error| tracing::warn!(%error, ?shaders, "triangle barycentric stage refused"),
+                )
+                .ok()??,
             )
         } else {
             None

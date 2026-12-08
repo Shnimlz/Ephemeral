@@ -71,6 +71,7 @@ Cuando se ejecuta `Ephemeral.exe play <exe-del-juego>`, el runtime corre el tít
 | `EPHEMERAL_NATIVE_COMPUTE` | Con `=1`, habilita decodificación de pipelines nativos `0x218` (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controla pases de optimización DXIL (`=0` los desactiva para diagnóstico). |
 | `EPHEMERAL_SHADER_TRACE` | Lista de hashes hexadecimales de 16 caracteres separados por coma para trazar la traducción DXIL de shaders concretos. |
+| `EPHEMERAL_SHADER_EXPERIMENTAL` | Con `=1`, enruta la traducción de shaders a `crates/shader-exp` (`ephemeral-shader-exp`) con clave de caché aislada para no alterar las cachés estables de `crates/shader/`. |
 | `EPHEMERAL_TEST_UNITY_EXPOSURE` / `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` | Con `=1`, fuerzan exposición unitaria o *bloom* cero en el shader composite `6318f669e4f17d65` para diagnóstico. |
 
 ### Fallback Mesh (`mesh=false`), AMD y Iluminación
@@ -91,6 +92,7 @@ Cuando se ejecuta `Ephemeral.exe play <exe-del-juego>`, el runtime corre el tít
 | `EPHEMERAL_DSTORAGE_LOG` | Activa traza detallada de operaciones DirectStorage (`F`, `R`, `D`, `W`, `V`). |
 | `EPHEMERAL_HEAP_TEXTURES` | Con `=0`, desactiva la subida anticipada de texturas elegidas por índice en el heap. |
 | `EPHEMERAL_TEXTURE_STAGE_MB` | Límite manual en MiB por cuadro para subir texturas del heap. |
+| `EPHEMERAL_TEX_TURN_SPREAD` | Con `=1` (activo por defecto) reparte los turnos de hashing de texturas vigiladas entre los 8 cuadros; `=0` restaura el turno heredado `(start >> 16) % 8`. |
 | `EPHEMERAL_BAKE_TEXTURES_MS` / `EPHEMERAL_BAKE_SOURCES_ONLY` | Controlan el presupuesto de tiempo y preparación previa de fuentes en pases *bake*. |
 | `EPHEMERAL_VRAM_MARGIN_MB` | Margen de reserva en VRAM local (por defecto `300` MiB en GPUs discretas <= 10 GiB; `0` restaura la política previa). |
 | `EPHEMERAL_SHARED_TEXTURE_CAP_MB` | Tope manual en MiB para el uso compartido L0 (RAM del host) al desbordar texturas fuera de VRAM (por defecto escala según la RAM física total: `0` en `<= 10 GiB`, hasta `3 GiB` en `<= 14 GiB`, hasta `5 GiB` en `< 20 GiB`). |

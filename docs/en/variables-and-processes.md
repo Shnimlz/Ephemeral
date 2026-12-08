@@ -71,6 +71,7 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_NATIVE_COMPUTE` | With `=1`, enables `0x218` native pipeline decoding (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controls DXIL optimization passes (`=0` disables them for debugging). |
 | `EPHEMERAL_SHADER_TRACE` | Comma-separated 16-char hex shader hashes to trace DXIL translation for specific shaders. |
+| `EPHEMERAL_SHADER_EXPERIMENTAL` | With `=1`, routes shader translation through `crates/shader-exp` (`ephemeral-shader-exp`) using an isolated cache key so stable `crates/shader/` caches stay untouched. |
 | `EPHEMERAL_TEST_UNITY_EXPOSURE` / `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` | With `=1`, force unity exposure or zero bloom in composite shader `6318f669e4f17d65` for diagnostics. |
 
 ### Mesh Fallback (`mesh=false`), AMD & Lighting
@@ -91,6 +92,7 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_DSTORAGE_LOG` | Enables detailed DirectStorage operation tracing (`F`, `R`, `D`, `W`, `V`). |
 | `EPHEMERAL_HEAP_TEXTURES` | With `=0`, disables proactive uploading of heap-indexed textures. |
 | `EPHEMERAL_TEXTURE_STAGE_MB` | Manual per-frame MiB cap for heap texture uploads. |
+| `EPHEMERAL_TEX_TURN_SPREAD` | With `=1` (default ON), spreads guarded texture hashing turns across all 8 frames; `=0` restores legacy `(start >> 16) % 8` turns. |
 | `EPHEMERAL_BAKE_TEXTURES_MS` / `EPHEMERAL_BAKE_SOURCES_ONLY` | Control time budget and source pre-staging for decoration bake passes. |
 | `EPHEMERAL_VRAM_MARGIN_MB` | Local VRAM safety margin (default `300` MiB on discrete GPUs <= 10 GiB; `0` restores prior policy). |
 | `EPHEMERAL_SHARED_TEXTURE_CAP_MB` | Manual MiB cap for shared L0 (host RAM) usage when textures overflow VRAM (defaults scale with total physical RAM: `0` on `<= 10 GiB`, up to `3 GiB` on `<= 14 GiB`, up to `5 GiB` on `< 20 GiB`). |

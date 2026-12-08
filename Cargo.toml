@@ -50,6 +50,7 @@ ephemeral-loader = { path = "crates/loader" }
 ephemeral-hle = { path = "crates/hle" }
 ephemeral-gpu = { path = "crates/gpu" }
 ephemeral-shader = { path = "crates/shader" }
+ephemeral-shader-exp = { path = "crates/shader-exp" }
 ephemeral-formats = { path = "crates/formats" }
 ephemeral-pipeline = { path = "crates/pipeline" }
 

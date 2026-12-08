@@ -283,12 +283,30 @@ impl Shader {
     fn translate_mesh_fallback(&self) -> Option<MeshFallback> {
         use ephemeral_shader::emit::{self, SLOT_MESH_INDICES, SLOT_MESH_VERTICES};
         let native = self.translated()?;
-        let (compute, layout) = emit::translate_mesh_as_compute(&self.container)
-            .inspect_err(|error| tracing::warn!(%error, shader = %self.hash, "mesh compute translation failed"))
-            .ok()?;
-        let vertex = emit::with_shader_trace(&self.container, || {
-            emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
-        })
+        let exp = crate::shader_cache::experimental();
+        let (compute, layout) = if exp {
+            ephemeral_shader_exp::compat::translate_mesh_as_compute_host(&self.container)
+        } else {
+            emit::translate_mesh_as_compute(&self.container).map_err(|e| e.to_string())
+        }
+        .inspect_err(
+            |error| tracing::warn!(%error, shader = %self.hash, "mesh compute translation failed"),
+        )
+        .ok()?;
+        let vertex = if exp {
+            ephemeral_shader_exp::emit::with_shader_trace(&self.container, || {
+                ephemeral_shader_exp::emit::mesh_vertex_shader(
+                    &native.host.dxil,
+                    layout.vertex_dwords,
+                )
+            })
+            .map_err(|e| e.to_string())
+        } else {
+            emit::with_shader_trace(&self.container, || {
+                emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
+            })
+            .map_err(|e| e.to_string())
+        }
         .inspect_err(
             |error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"),
         )

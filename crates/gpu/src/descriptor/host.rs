@@ -1798,6 +1798,7 @@ pub(crate) fn probe_view_limit() {
         let twins = raw_twins() && fits(2 * RAW_TWINS);
         if twins {
             ephemeral_shader::emit::set_raw_views(RAW_TWINS);
+            ephemeral_shader_exp::emit::set_raw_views(RAW_TWINS);
         }
         // (The twins lie past the null slot.)
         let views = if twins {
@@ -1813,6 +1814,7 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         ephemeral_shader::emit::set_view_heap_limit(views - 1);
+        ephemeral_shader_exp::emit::set_view_heap_limit(views - 1);
     });
 }
 

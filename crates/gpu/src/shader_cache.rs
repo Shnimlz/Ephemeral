@@ -22,6 +22,17 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Whether `EPHEMERAL_SHADER_EXPERIMENTAL` routes shader translation through
+/// `ephemeral-shader-exp` (`crates/shader-exp`) instead of `ephemeral-shader`.
+pub(crate) fn experimental() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("EPHEMERAL_SHADER_EXPERIMENTAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes" | "TRUE" | "ON"))
+    })
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
@@ -59,18 +70,33 @@ fn build() -> [u8; 32] {
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
+    let exp = experimental();
     let fixed = FIXED.get_or_init(|| {
-        let limit = ephemeral_shader::emit::loop_limit();
+        let limit = if exp {
+            ephemeral_shader_exp::emit::loop_limit()
+        } else {
+            ephemeral_shader::emit::loop_limit()
+        };
         if limit != ephemeral_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
                 limit,
                 "EPHEMERAL_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut bytes = env!("EPHEMERAL_TRANSLATOR").as_bytes().to_vec();
+        let mut bytes = if exp {
+            let mut b = b"experimental:".to_vec();
+            b.extend_from_slice(env!("EPHEMERAL_TRANSLATOR_EXP").as_bytes());
+            b
+        } else {
+            env!("EPHEMERAL_TRANSLATOR").as_bytes().to_vec()
+        };
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
-        bytes.push(ephemeral_shader::emit::group_sync());
+        bytes.push(if exp {
+            ephemeral_shader_exp::emit::group_sync()
+        } else {
+            ephemeral_shader::emit::group_sync()
+        });
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `EPHEMERAL_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -103,12 +129,22 @@ fn build() -> [u8; 32] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
         // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&ephemeral_shader::emit::shader_opt().to_le_bytes());
+        let shader_opt = if exp {
+            ephemeral_shader_exp::emit::shader_opt()
+        } else {
+            ephemeral_shader::emit::shader_opt()
+        };
+        bytes.extend_from_slice(&shader_opt.to_le_bytes());
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in ephemeral_shader::emit::host_settings() {
+    let host_settings = if exp {
+        ephemeral_shader_exp::emit::host_settings()
+    } else {
+        ephemeral_shader::emit::host_settings()
+    };
+    for value in host_settings {
         hash.update(&value.to_le_bytes());
     }
     *hash.finalize().as_bytes()
@@ -146,7 +182,11 @@ pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String>
 }
 
 fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
+    let exp = experimental();
     let translate = |c: &[u8]| {
+        if exp {
+            return ephemeral_shader_exp::compat::translate_host(c, wide_first(c), masked);
+        }
         let run = || {
             ephemeral_shader::emit::with_wide_first(wide_first(c), || {
                 ephemeral_shader::emit::translate(c)
@@ -159,7 +199,12 @@ fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> 
         }
         .map_err(|e| e.to_string())
     };
-    if ephemeral_shader::emit::shader_trace_selected(container) {
+    let trace_selected = if exp {
+        ephemeral_shader_exp::emit::shader_trace_selected(container)
+    } else {
+        ephemeral_shader::emit::shader_trace_selected(container)
+    };
+    if trace_selected {
         // A cached DXIL blob would skip every translation stage we want to see.
         return translate(container);
     }
@@ -177,7 +222,12 @@ fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> 
                 also(b"pixel-mask");
             }
             // (here and not in `build`: `EPHEMERAL_SHADOW_RAYS_LIT` changes these programs alone)
-            if ephemeral_shader::emit::occludes_shadow_rays(container) {
+            let occludes = if exp {
+                ephemeral_shader_exp::emit::occludes_shadow_rays(container)
+            } else {
+                ephemeral_shader::emit::occludes_shadow_rays(container)
+            };
+            if occludes {
                 also(b"shadow-rays-occluded");
             }
             cached(cache, &build, container, translate)
@@ -551,5 +601,13 @@ mod tests {
         assert_ne!(k_default, k_analyze);
         assert_ne!(k_analyze, k_both);
         assert_ne!(k_default, k_both);
+    }
+
+    #[test]
+    fn experimental_key_is_isolated_from_stable() {
+        let stable = env!("EPHEMERAL_TRANSLATOR").as_bytes();
+        let mut exp = b"experimental:".to_vec();
+        exp.extend_from_slice(env!("EPHEMERAL_TRANSLATOR_EXP").as_bytes());
+        assert_ne!(blake3::hash(stable), blake3::hash(&exp));
     }
 }

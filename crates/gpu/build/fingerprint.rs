@@ -36,6 +36,28 @@ pub fn translator_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+#[allow(dead_code)]
+pub fn experimental_translator_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = [
+        "Cargo.lock",
+        "Cargo.toml",
+        "crates/shader-exp/Cargo.toml",
+        "crates/shader-exp/build.rs",
+        "crates/gpu/src/shader_cache.rs",
+    ]
+    .map(|path| root.join(path))
+    .to_vec();
+    for name in ["rust-toolchain.toml", "rust-toolchain"] {
+        let path = root.join(name);
+        if path.try_exists()? {
+            files.push(path);
+        }
+    }
+    shader_sources(&root.join("crates/shader-exp/src"), &mut files)?;
+    files.sort_unstable();
+    Ok(files)
+}
+
 pub fn fingerprint(root: &Path, files: &[PathBuf]) -> io::Result<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     for path in files {

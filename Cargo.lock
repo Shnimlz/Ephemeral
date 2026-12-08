@@ -120,6 +120,7 @@ dependencies = [
  "ephemeral-formats",
  "ephemeral-pipeline",
  "ephemeral-shader",
+ "ephemeral-shader-exp",
  "tempfile",
  "tracing",
  "windows",
@@ -182,6 +183,18 @@ name = "ephemeral-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "thiserror",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "ephemeral-shader-exp"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ephemeral-shader",
  "thiserror",
  "windows",
  "windows-sys",

@@ -14,6 +14,10 @@ fn main() -> io::Result<()> {
         "cargo:rerun-if-changed={}",
         root.join("crates/shader/src").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/shader-exp/src").display()
+    );
 
     let files = fingerprint::translator_files(&root)?;
     for path in &files {
@@ -21,5 +25,15 @@ fn main() -> io::Result<()> {
     }
     let hash = fingerprint::fingerprint(&root, &files)?;
     println!("cargo:rustc-env=EPHEMERAL_TRANSLATOR={}", hash.to_hex());
+
+    let exp_files = fingerprint::experimental_translator_files(&root)?;
+    for path in &exp_files {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let exp_hash = fingerprint::fingerprint(&root, &exp_files)?;
+    println!(
+        "cargo:rustc-env=EPHEMERAL_TRANSLATOR_EXP={}",
+        exp_hash.to_hex()
+    );
     Ok(())
 }
