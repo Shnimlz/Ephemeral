@@ -84,8 +84,11 @@ const PAGE: u64 = 1 << 16;
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
 const PIECE: usize = 4096;
-/// Pages held, at most (3 GiB).
-const MOST: usize = 3 << 14;
+/// Pages held, at most (3 GiB on >= 20 GiB RAM, scaled down on <= 16 GiB).
+fn memory_pages_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| crate::host::memory_arena_pages_limit(crate::host::total_physical_ram()))
+}
 /// Pages of title memory with small title buffers in them, at most.
 const WINDOWS: usize = 512;
 /// The biggest packed structure taken for one.
@@ -378,11 +381,12 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        let most = memory_pages_limit();
+        if self.pages.len() >= most {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
-                    MOST,
+                    most,
                     "title memory by address: no more pages are taken; others read zeros"
                 )
             });
@@ -1047,7 +1051,8 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    let most = memory_pages_limit();
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < most && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

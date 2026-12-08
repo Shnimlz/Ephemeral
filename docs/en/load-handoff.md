@@ -1,5 +1,37 @@
 # Ephemeral Handoff · Game Loading & Performance
 
+## Status and handoff · December 8, 2026
+
+**Priority: isolate the compute or mesh shader causing facial distortion (mouth/jaw) while keeping stability without ahead submissions.** Environment, vehicle, clothing, and skin textures now stream cleanly when combining `EPHEMERAL_AUTO_START_DELAY=60..120`, `EPHEMERAL_TEXTURE_STAGE_MB=64..512`, and `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM=1` on a clean cache, and `EPHEMERAL_RT_MISS=1` raised 3D scene performance to **3.9–4.2 FPS** (`141–159 ms` GPU). The remaining visual symptom in close-ups is a stretched/distorted mouth and jaw, present both with and without `RT_MISS=1` and with `0` pending PSOs.
+
+### Changes & Ports Applied (December 8)
+
+Based on `a7eb115`, ported from `larp` (`bf53ca5..7e48417`) without modifying `crates/shader/` so existing local shader caches remain valid:
+
+- **Descriptors (`c5afd02`)** in [descriptor/host.rs](../../crates/gpu/src/descriptor/host.rs): `sampler_in_views` prevents `CreateSampler` on view heaps in `make_at`, `make_listed`, and slot mirroring, emitting a null view instead.
+- **Fence COM retention (`6e1c82a`)** in [fence.rs](../../crates/gpu/src/fence.rs), [queue.rs](../../crates/gpu/src/queue.rs), [queue/behind.rs](../../crates/gpu/src/queue/behind.rs), and [host.rs](../../crates/gpu/src/host.rs): `FenceRef` retains a COM reference across `Held::Wait`, `Held::Signal`, `Late::Signal`, and `late_signal`.
+- **XMA audio (`4869b47`)** in [xma.rs](../../crates/formats/src/xma.rs): `next_frame` stops scanning on the `0x7fff` end-of-packet sentinel.
+- **Static TLS (`5e6f497`)** in [tls.rs](../../crates/loader/src/tls.rs): `patch` checks `i32::try_from(rel)` before patching and `redirect` restores protection and flushes the instruction cache on failure.
+- **Captured-frame shader probe (`EPHEMERAL_FRAME_SHADERS=1`)** in [draw.rs](../../crates/gpu/src/draw.rs#L5207-L5235): `note_frame_shader` logs each unique `dispatch`, `mesh-compute`, and `indirect-*` pipeline once per captured frame.
+- **Environment variable docs** updated in [variables-and-processes.md](variables-and-processes.md) and [variables-y-procesos.md](../es/variables-y-procesos.md).
+
+### Runs of the day (RX 5500, Wine 11.23 + VKD3D-Proton `020fc9441762f67+`, `mesh=false`)
+
+| Local run (`local/runs/`) | Session / key configuration | Outcome & measurements |
+| --- | --- | --- |
+| `20261208-064409-F11zuC` | `amd-ge-live`, `EPHEMERAL_RELAY=1` | `rc=5` at 48 s (`0x887A0005` / `VK_ERROR_DEVICE_LOST`) after frame 1024; no `sampler_in_views` warnings. |
+| `20261208-064934-MIWDwu` | `amd-ge-live`, `RELAY=0`, `LATE_WAIT=0`, `AUTO_FRAME=1` | Stable >4 min; clean 3D scene in `frame-1131.png` (`0.4 fps`, `4,539` draws/frame throttled by continuous ~325 render-target dumps/s). |
+| `20261208-071007-9kS4VK` | `amd-ge-nobloom`, `ZERO_COMPOSITE_BLOOM=1`, `STAGE_MB=64`, `AUTO_START_DELAY=60` | Stable >7 min; sharp `frame-2048.png` and `frame-4096.png` without bloom halo; `170,984` textures (`11,287 MB`); once at `0 being made`, held **2.7–2.9 FPS** (`339–380 ms/frame`, `4,015` draws/frame). |
+| `20261208-073119-Y1utTZ` | `amd-ge-nobloom`, `LATE_WAIT=1`, `MESH_BATCHES=8` | `rc=5` at 69 s from GPU page fault (`GCVM_L2_PROTECTION_FAULT_STATUS: 0x601031`, `TCP`, `PERMISSION_FAULTS: 3`) → `VK_ERROR_DEVICE_LOST`. |
+| `20261208-073349-FbGHyl` | `amd-ge-nobloom`, `LATE_WAIT=0`, `MESH_BATCHES=8`, `AUTO_START_DELAY=15` | No page fault (confirms `LATE_WAIT=1` triggered it), but `753` PSOs still compiling and higher GPU time (`318.9 ms`, `1.4–1.6 FPS`). |
+| `20261208-073642-67ovNE` / `20261208-074541-weEHcZ` | `amd-ge-nobloom`, `LATE_WAIT=0`, `MESH_BATCHES=1`, `AUTO_START_DELAY=120` | Stable >12 min; `0 being made`, `0` dropped draws, **2.6–2.7 FPS** (`377.2 ms/frame`, `4,411` draws/frame), texture queue steady at `~585 waiting`. |
+| `20261208-080447-NhTwIj` | `amd-ge-nobloom`, `TEXTURE_STAGE_MB=512` | Sharp textures (`100,853` uploaded, `5,956 MB`); mouth/jaw distortion persists. |
+| `20261208-081344-QnJTPy` | `amd-ge-rtmiss`, `RT_MISS=1`, `ZERO_COMPOSITE_BLOOM=1`, `STAGE_MB=512` | Skips ~382 `ray-traced skin` dispatches/frame; GPU drops to **`141–159 ms`** and rises to **3.9–4.2 FPS** (`238–253 ms/frame`); mouth distortion unchanged, ruling out RT as the cause. |
+
+**Next step:** run `Ephemeral.exe play <game-exe>` (or an untracked local launcher under `local/`) with `EPHEMERAL_RT_MISS=1`, `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM=1`, `EPHEMERAL_RELAY=0`, `EPHEMERAL_LATE_WAIT=0`, `EPHEMERAL_CAPTURE_ON=<path-to-capture-frame.request>`, and `EPHEMERAL_FRAME_SHADERS=1`, then trigger a capture during a cutscene showing the distorted mouth to inspect the compute and mesh shader hashes logged. *(Note: the `local/amd-ge-*` and `local/runs/` paths listed above are local untracked test directories outside Git.)*
+
+---
+
 ## Status and handoff · December 7, 2026
 
 **Priority: restore interior materials and measure when they become available on the GPU.** Mesh fallback reaches the world and draws characters. The user still sees interior surfaces that look untextured after a long load and, in close-ups, an irregular mouth and unusually bright eyes. These are separate symptoms; no common root cause has been confirmed. The complete December 6 scene below is a historical reference, not a guarantee for current runs.

@@ -67,7 +67,7 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_PIPELINE_WORKERS` | Number of background worker threads for parallel PSO compilation. |
 | `EPHEMERAL_PIPELINE_COMPUTE_WAIT` | With `=0`, skips compute dispatches whose PSO is still compiling instead of stalling the main thread. |
 | `EPHEMERAL_PIPELINE_NOW_FIRST` | With `=0`, orders requested PSOs strictly by arrival instead of prioritizing current-frame draws. |
-| `EPHEMERAL_PIPELINE_STACK_MIB` | Stack size in MiB for pipeline compiler threads (default `64`). |
+| `EPHEMERAL_PIPELINE_STACK_MIB` | Stack size in MiB for pipeline compiler threads (default `64`, or `32` with `< 20 GiB` RAM). |
 | `EPHEMERAL_NATIVE_COMPUTE` | With `=1`, enables `0x218` native pipeline decoding (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controls DXIL optimization passes (`=0` disables them for debugging). |
 | `EPHEMERAL_SHADER_TRACE` | Comma-separated 16-char hex shader hashes to trace DXIL translation for specific shaders. |
@@ -93,9 +93,10 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_TEXTURE_STAGE_MB` | Manual per-frame MiB cap for heap texture uploads. |
 | `EPHEMERAL_BAKE_TEXTURES_MS` / `EPHEMERAL_BAKE_SOURCES_ONLY` | Control time budget and source pre-staging for decoration bake passes. |
 | `EPHEMERAL_VRAM_MARGIN_MB` | Local VRAM safety margin (default `300` MiB on discrete GPUs <= 10 GiB; `0` restores prior policy). |
+| `EPHEMERAL_SHARED_TEXTURE_CAP_MB` | Manual MiB cap for shared L0 (host RAM) usage when textures overflow VRAM (defaults scale with total physical RAM: `0` on `<= 10 GiB`, up to `3 GiB` on `<= 14 GiB`, up to `5 GiB` on `< 20 GiB`). |
 | `EPHEMERAL_CARD_REHASH_RUNS` | With `=1` (default ON), re-hashes uploaded runs to skip unchanged re-uploads; `=0` disables it. |
 | `EPHEMERAL_CARD_PASS_TIME` / `EPHEMERAL_CARD_PASS_SPLIT` | Enable CPU timing probes for memory copy, hash, and compare passes. |
-| `EPHEMERAL_IDLE_LISTS` | Maximum retained idle command lists (default `512`). |
+| `EPHEMERAL_IDLE_LISTS` | Maximum retained idle command lists (default `512`, or `256`/`128` with `< 20 GiB`/`<= 10 GiB` RAM). |
 | `EPHEMERAL_NULL_MAGENTA` | With `=1`, fills certain null 2D SRVs with magenta for visual debugging. |
 | `EPHEMERAL_TEXTURE_TRACE` | Traces page and mip events for a hex `address+length` range. |
 

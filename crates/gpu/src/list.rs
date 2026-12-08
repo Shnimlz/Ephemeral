@@ -304,7 +304,10 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `EPHEMERAL_SCRATCH_POOL=0`).
 #[cfg(windows)]
-const IDLE_UPLOAD_BYTES: u64 = 256 << 20;
+fn idle_upload_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| crate::host::idle_list_defaults(crate::host::total_physical_ram()).1)
+}
 
 /// Caps retained command allocators independently of upload scratch memory.
 #[cfg(windows)]
@@ -314,7 +317,7 @@ fn idle_list_limit() -> usize {
         std::env::var("EPHEMERAL_IDLE_LISTS")
             .ok()
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(512)
+            .unwrap_or_else(|| crate::host::idle_list_defaults(crate::host::total_physical_ram()).0)
     })
 }
 
@@ -376,7 +379,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < max_idle_lists && idle.1 + bytes <= IDLE_UPLOAD_BYTES {
+        if idle.0.len() < max_idle_lists && idle.1 + bytes <= idle_upload_limit() {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }

@@ -1861,10 +1861,52 @@ fn shared_texture_headroom(budget: u64, used: u64) -> u64 {
     (budget / 100 * 82).saturating_sub(used)
 }
 
+#[cfg(any(windows, test))]
+fn shared_texture_headroom_for(
+    shared_budget: u64,
+    shared_used: u64,
+    total_phys: Option<u64>,
+    cap_override: Option<u64>,
+) -> u64 {
+    const GIB: u64 = 1 << 30;
+    let base = shared_texture_headroom(shared_budget, shared_used);
+    if let Some(cap) = cap_override {
+        return base.min(cap.saturating_sub(shared_used));
+    }
+    match total_phys {
+        Some(total) if total <= 10 * GIB => 0,
+        Some(total) if total <= 14 * GIB => {
+            let cap = (total / 4).min(3 * GIB);
+            base.min(cap.saturating_sub(shared_used))
+        }
+        Some(total) if total < 20 * GIB => {
+            let cap = (total / 3).min(5 * GIB);
+            base.min(cap.saturating_sub(shared_used))
+        }
+        _ => base,
+    }
+}
+
+#[cfg(windows)]
+fn shared_texture_cap_override() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("EPHEMERAL_SHARED_TEXTURE_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
+    })
+}
+
 #[cfg(windows)]
 fn shared_texture_room(budget: u64, used: u64) -> u64 {
-    shared_texture_headroom(budget, used)
-        .min(crate::host::available_physical_ram().map_or(0, |free| free.saturating_sub(2 << 30)))
+    shared_texture_headroom_for(
+        budget,
+        used,
+        crate::host::total_physical_ram(),
+        shared_texture_cap_override(),
+    )
+    .min(crate::host::available_physical_ram().map_or(0, |free| free.saturating_sub(2 << 30)))
 }
 
 #[cfg(windows)]
@@ -5472,6 +5514,37 @@ float4 lit() : SV_Target { return 1.0; }
             (13_120 - 5034) * MIB
         );
         assert_eq!(shared_texture_headroom(0, 0), 0);
+
+        const GIB: u64 = 1 << 30;
+        // 8 GiB RAM: no L0 texture overflow into system RAM.
+        assert_eq!(
+            shared_texture_headroom_for(8 * GIB, 512 * MIB, Some(8 * GIB), None),
+            0
+        );
+        // 12 GiB RAM: caps shared usage at 3 GiB.
+        assert_eq!(
+            shared_texture_headroom_for(12 * GIB, 1 * GIB, Some(12 * GIB), None),
+            2 * GIB
+        );
+        assert_eq!(
+            shared_texture_headroom_for(12 * GIB, 3 * GIB, Some(12 * GIB), None),
+            0
+        );
+        // 16 GiB RAM: caps shared usage at 5 GiB.
+        assert_eq!(
+            shared_texture_headroom_for(16 * GIB, 2 * GIB, Some(16 * GIB), None),
+            3 * GIB
+        );
+        // >= 20 GiB RAM or unknown: keeps full 82% shared budget headroom.
+        assert_eq!(
+            shared_texture_headroom_for(16 * GIB, 2 * GIB, Some(32 * GIB), None),
+            (16 * GIB / 100 * 82) - 2 * GIB
+        );
+        // Explicit override takes precedence.
+        assert_eq!(
+            shared_texture_headroom_for(16 * GIB, 512 * MIB, Some(8 * GIB), Some(1 * GIB)),
+            512 * MIB
+        );
     }
 
     #[cfg(windows)]

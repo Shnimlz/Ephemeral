@@ -206,6 +206,7 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    most_fn: Option<fn() -> usize>,
     /// Blocks being made ahead by a thread outside the lock ([`take_from`]),
     /// counted as empty ones so that no two threads make the same one.
     making_ahead: usize,
@@ -218,6 +219,18 @@ impl<B: Clone> Pool<B> {
             resting: VecDeque::new(),
             spare: 0,
             most,
+            most_fn: None,
+            making_ahead: 0,
+        }
+    }
+
+    const fn new_dynamic(most: usize, most_fn: fn() -> usize) -> Pool<B> {
+        Pool {
+            blocks: Vec::new(),
+            resting: VecDeque::new(),
+            spare: 0,
+            most,
+            most_fn: Some(most_fn),
             making_ahead: 0,
         }
     }
@@ -392,7 +405,8 @@ impl<B: Clone> Pool<B> {
             }
         }
         // (Without a piece given back too, once there is less room.)
-        let most = SPARES.load(Ordering::Relaxed).min(self.most);
+        let limit = self.most_fn.map_or(self.most, |f| f());
+        let most = SPARES.load(Ordering::Relaxed).min(limit);
         if any || most < self.spare {
             self.spare = most;
             let mut spare = 0;
@@ -441,8 +455,13 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
+fn staging_kept() -> usize {
+    static KEPT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| crate::host::staging_kept_blocks(crate::host::total_physical_ram()))
+}
+
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new_dynamic(STAGING_KEPT, staging_kept));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())

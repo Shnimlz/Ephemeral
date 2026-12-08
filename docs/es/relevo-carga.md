@@ -1,5 +1,37 @@
 # Relevo de Ephemeral · carga del juego
 
+## Estado y relevo · 8 de diciembre de 2026
+
+**Prioridad: aislar el *compute* o *mesh shader* responsable de la deformación facial (boca/mandíbula) y mantener la estabilidad sin envíos adelantados.** Las texturas de escenario, vehículos, ropa y piel ya cargan nítidas al combinar `EPHEMERAL_AUTO_START_DELAY=60..120`, `EPHEMERAL_TEXTURE_STAGE_MB=64..512` y `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM=1` en caché limpia, y `EPHEMERAL_RT_MISS=1` elevó el rendimiento en escena 3D a **3,9–4,2 FPS** (`141–159 ms` en GPU). El síntoma visual pendiente en primeros planos es la boca/mandíbula estirada o deformada, presente tanto con `RT_MISS=1` como sin él y con `0` PSOs pendientes.
+
+### Cambios y puertos aplicados (8 de diciembre)
+
+Sobre `a7eb115`, portados desde `larp` (`bf53ca5..7e48417`) sin modificar `crates/shader/` para conservar intactas las cachés locales:
+
+- **Descriptores (`c5afd02`)** en [descriptor/host.rs](../../crates/gpu/src/descriptor/host.rs): `sampler_in_views` evita llamar `CreateSampler` sobre heaps de vistas en `make_at`, `make_listed` y espejado de slots, colocando una vista nula.
+- **Retención COM de fences (`6e1c82a`)** en [fence.rs](../../crates/gpu/src/fence.rs), [queue.rs](../../crates/gpu/src/queue.rs), [queue/behind.rs](../../crates/gpu/src/queue/behind.rs) y [host.rs](../../crates/gpu/src/host.rs): `FenceRef` retiene una referencia COM en `Held::Wait`, `Held::Signal`, `Late::Signal` y `late_signal`.
+- **Audio XMA (`4869b47`)** en [xma.rs](../../crates/formats/src/xma.rs): `next_frame` detiene el recorrido ante el centinela `0x7fff`.
+- **TLS estático (`5e6f497`)** en [tls.rs](../../crates/loader/src/tls.rs): `patch` valida `i32::try_from(rel)` antes de escribir y `redirect` restaura protección y vacía caché de instrucciones si falla.
+- **Sonda por cuadro capturado (`EPHEMERAL_FRAME_SHADERS=1`)** en [draw.rs](../../crates/gpu/src/draw.rs#L5207-L5235): `note_frame_shader` registra una vez por cuadro capturado cada `dispatch`, `mesh-compute` e `indirect-*` con su `pipeline`.
+- **Documentación de variables** en [variables-y-procesos.md](variables-y-procesos.md) y [variables-and-processes.md](../en/variables-and-processes.md).
+
+### Corridas del día (RX 5500, Wine 11.23 + VKD3D-Proton `020fc9441762f67+`, `mesh=false`)
+
+| Corrida local (`local/runs/`) | Sesión / configuración clave | Resultado y mediciones |
+| --- | --- | --- |
+| `20261208-064409-F11zuC` | `amd-ge-live`, `EPHEMERAL_RELAY=1` | `rc=5` a los 48 s (`0x887A0005` / `VK_ERROR_DEVICE_LOST`) tras el frame 1024; sin avisos de `sampler_in_views`. |
+| `20261208-064934-MIWDwu` | `amd-ge-live`, `RELAY=0`, `LATE_WAIT=0`, `AUTO_FRAME=1` | Estable >4 min; `frame-1131.png` limpio en escena 3D (`0,4 fps`, `4.539` dibujos/cuadro frenado por volcado continuo de ~325 render targets/s). |
+| `20261208-071007-9kS4VK` | `amd-ge-nobloom`, `ZERO_COMPOSITE_BLOOM=1`, `STAGE_MB=64`, `AUTO_START_DELAY=60` | Estable >7 min; `frame-2048.png` y `frame-4096.png` nítidos sin halo de bloom; `170.984` texturas (`11.287 MB`); con `0 being made` se mantuvo en **2,7–2,9 FPS** (`339–380 ms/cuadro`, `4.015` dibujos/cuadro). |
+| `20261208-073119-Y1utTZ` | `amd-ge-nobloom`, `LATE_WAIT=1`, `MESH_BATCHES=8` | `rc=5` a los 69 s por fallo de página en GPU (`GCVM_L2_PROTECTION_FAULT_STATUS: 0x601031`, `TCP`, `PERMISSION_FAULTS: 3`) → `VK_ERROR_DEVICE_LOST`. |
+| `20261208-073349-FbGHyl` | `amd-ge-nobloom`, `LATE_WAIT=0`, `MESH_BATCHES=8`, `AUTO_START_DELAY=15` | Sin *page fault* (confirma que `LATE_WAIT=1` lo disparaba), pero `753` PSOs pendientes y mayor tiempo GPU (`318,9 ms`, `1,4–1,6 FPS`). |
+| `20261208-073642-67ovNE` / `20261208-074541-weEHcZ` | `amd-ge-nobloom`, `LATE_WAIT=0`, `MESH_BATCHES=1`, `AUTO_START_DELAY=120` | Estable >12 min; `0 being made`, `0` dibujos descartados, **2,6–2,7 FPS** (`377,2 ms/cuadro`, `4.411` dibujos/cuadro), cola de texturas en `~585 waiting`. |
+| `20261208-080447-NhTwIj` | `amd-ge-nobloom`, `TEXTURE_STAGE_MB=512` | Texturas nítidas (`100.853` subidas, `5.956 MB`); persiste la deformación en boca/mandíbula. |
+| `20261208-081344-QnJTPy` | `amd-ge-rtmiss`, `RT_MISS=1`, `ZERO_COMPOSITE_BLOOM=1`, `STAGE_MB=512` | Omite ~382 *dispatches* `ray-traced skin`/cuadro; GPU baja a **`141–159 ms`** y sube a **3,9–4,2 FPS** (`238–253 ms/cuadro`); las bocas siguen igual, descartando relación con RT. |
+
+**Siguiente paso:** ejecutar `Ephemeral.exe play <exe-del-juego>` (o el lanzador local no versionado en `local/`) con `EPHEMERAL_RT_MISS=1`, `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM=1`, `EPHEMERAL_RELAY=0`, `EPHEMERAL_LATE_WAIT=0`, `EPHEMERAL_CAPTURE_ON=<ruta-a-capture-frame.request>` y `EPHEMERAL_FRAME_SHADERS=1`, y disparar una captura durante una cinemática con la boca deformada para revisar los hashes de *compute* y *mesh* registrados en el log. *(Nota: las carpetas `local/amd-ge-*` y `local/runs/` citadas arriba son sesiones y registros locales fuera de Git.)*
+
+---
+
 ## Estado y relevo · 7 de diciembre de 2026
 
 **Prioridad: recuperar los materiales del interior y medir cuándo quedan disponibles en GPU.** El fallback mesh llega al mundo y dibuja personajes. El usuario sigue viendo superficies interiores sin textura aparente tras una carga larga, y en primer plano, una boca irregular y brillos anómalos en los ojos. Son síntomas distintos; no se ha confirmado una causa común. La escena completa documentada el día 6 se conserva como referencia histórica, no como garantía para las corridas actuales.

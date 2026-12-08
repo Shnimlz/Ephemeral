@@ -688,11 +688,16 @@ fn next(screens_only: bool) -> Arc<Pending> {
 fn pipeline_stack() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
+        #[cfg(windows)]
+        let default_mib =
+            crate::host::pipeline_stack_mib_default(crate::host::total_physical_ram());
+        #[cfg(not(windows))]
+        let default_mib = 64;
         let mib = std::env::var("EPHEMERAL_PIPELINE_STACK_MIB")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|value| (2..=128).contains(value))
-            .unwrap_or(64);
+            .unwrap_or(default_mib);
         mib << 20
     })
 }

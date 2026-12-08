@@ -138,6 +138,24 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        let total = (ok && m.ullTotalPhys > 0).then_some(m.ullTotalPhys);
+        if let Some(bytes) = total {
+            tracing::info!(total_ram_mb = bytes >> 20, "host physical RAM detected");
+        }
+        total
+    })
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -613,10 +631,59 @@ pub(crate) fn keep_freed() -> bool {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes ([`keep_freed`]).
+/// when free physical RAM or total physical RAM is low. Never returns less
+/// than 2,000 ms. With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    ram_idle_for(avail_phys, keep_freed())
+    ram_idle_for_total(avail_phys, total_physical_ram(), keep_freed())
+}
+
+fn ram_idle_for_total(avail_phys: Option<u64>, total_phys: Option<u64>, keep: bool) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let ms = ram_idle_for(avail_phys, keep);
+    match total_phys {
+        Some(total) if total <= 10 * GIB => ms.min(2_000),
+        Some(total) if total < 20 * GIB => ms.min(5_000),
+        _ => ms,
+    }
+}
+
+/// Number of 64 MiB staging blocks retained in [`crate::pool`] based on total physical RAM.
+pub(crate) fn staging_kept_blocks(total_phys: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match total_phys {
+        Some(total) if total <= 10 * GIB => 2,
+        Some(total) if total < 20 * GIB => 4,
+        _ => 8,
+    }
+}
+
+/// Maximum 64 KiB pages retained in [`crate::memory`] arenas based on total physical RAM.
+pub(crate) fn memory_arena_pages_limit(total_phys: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match total_phys {
+        Some(total) if total <= 10 * GIB => 1 << 14,
+        Some(total) if total < 20 * GIB => 2 << 14,
+        _ => 3 << 14,
+    }
+}
+
+/// Default `(idle_lists, idle_upload_bytes)` for [`crate::list`] based on total physical RAM.
+pub(crate) fn idle_list_defaults(total_phys: Option<u64>) -> (usize, u64) {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match total_phys {
+        Some(total) if total <= 10 * GIB => (128, 64 << 20),
+        Some(total) if total < 20 * GIB => (256, 128 << 20),
+        _ => (512, 256 << 20),
+    }
+}
+
+/// Default stack size in MiB for pipeline compiler worker threads based on total physical RAM.
+pub(crate) fn pipeline_stack_mib_default(total_phys: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    match total_phys {
+        Some(total) if total < 20 * GIB => 32,
+        _ => 64,
+    }
 }
 
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
@@ -2442,6 +2509,23 @@ const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
+fn spare_scratch_limit_for(total_phys: Option<u64>, keep: bool) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if !keep {
+        return SPARE_MOST;
+    }
+    match total_phys {
+        Some(total) if total <= 10 * GIB => SPARE_MOST,
+        Some(total) if total < 20 * GIB => 256 << 20,
+        _ => SPARE_KEPT,
+    }
+}
+
+fn spare_scratch_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| spare_scratch_limit_for(total_physical_ram(), keep_freed()))
+}
+
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
 /// is reset or dropped, for the next list. Before, a list kept every chunk
@@ -2635,11 +2719,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(
-                    chunk,
-                    size,
-                    if keep_freed() { SPARE_KEPT } else { SPARE_MOST },
-                )
+                spare.give(chunk, size, spare_scratch_limit())
             } else {
                 Some(chunk)
             };
@@ -15203,6 +15283,55 @@ mod batch {
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn low_total_ram_scales_pools_and_idle_timeout() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            super::ram_idle_for_total(Some(6 * gib), Some(8 * gib), true),
+            2_000
+        );
+        assert_eq!(
+            super::ram_idle_for_total(Some(8 * gib), Some(12 * gib), true),
+            5_000
+        );
+        assert_eq!(
+            super::ram_idle_for_total(Some(12 * gib), Some(32 * gib), true),
+            300_000
+        );
+
+        assert_eq!(
+            super::spare_scratch_limit_for(Some(8 * gib), true),
+            128 << 20
+        );
+        assert_eq!(
+            super::spare_scratch_limit_for(Some(12 * gib), true),
+            256 << 20
+        );
+        assert_eq!(
+            super::spare_scratch_limit_for(Some(32 * gib), true),
+            1 << 30
+        );
+        assert_eq!(
+            super::spare_scratch_limit_for(Some(32 * gib), false),
+            128 << 20
+        );
+
+        assert_eq!(super::staging_kept_blocks(Some(8 * gib)), 2);
+        assert_eq!(super::staging_kept_blocks(Some(12 * gib)), 4);
+        assert_eq!(super::staging_kept_blocks(Some(32 * gib)), 8);
+
+        assert_eq!(super::memory_arena_pages_limit(Some(8 * gib)), 1 << 14);
+        assert_eq!(super::memory_arena_pages_limit(Some(12 * gib)), 2 << 14);
+        assert_eq!(super::memory_arena_pages_limit(Some(32 * gib)), 3 << 14);
+
+        assert_eq!(super::idle_list_defaults(Some(8 * gib)), (128, 64 << 20));
+        assert_eq!(super::idle_list_defaults(Some(12 * gib)), (256, 128 << 20));
+        assert_eq!(super::idle_list_defaults(Some(32 * gib)), (512, 256 << 20));
+
+        assert_eq!(super::pipeline_stack_mib_default(Some(12 * gib)), 32);
+        assert_eq!(super::pipeline_stack_mib_default(Some(32 * gib)), 64);
     }
 
     /// New memory is counted under its own kind.

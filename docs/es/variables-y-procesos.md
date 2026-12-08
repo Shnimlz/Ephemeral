@@ -67,7 +67,7 @@ Cuando se ejecuta `Ephemeral.exe play <exe-del-juego>`, el runtime corre el tít
 | `EPHEMERAL_PIPELINE_WORKERS` | Número de hilos *workers* para compilar PSOs en paralelo. |
 | `EPHEMERAL_PIPELINE_COMPUTE_WAIT` | Con `=0`, permite omitir despachos *compute* cuyo PSO aún está compilando en vez de bloquear el hilo principal. |
 | `EPHEMERAL_PIPELINE_NOW_FIRST` | Con `=0`, ordena los PSO por llegada estricta en lugar de priorizar los pedidos por el cuadro actual. |
-| `EPHEMERAL_PIPELINE_STACK_MIB` | Tamaño de pila en MiB para los hilos compiladores de pipelines (por defecto `64`). |
+| `EPHEMERAL_PIPELINE_STACK_MIB` | Tamaño de pila en MiB para los hilos compiladores de pipelines (por defecto `64`, o `32` con `< 20 GiB` de RAM). |
 | `EPHEMERAL_NATIVE_COMPUTE` | Con `=1`, habilita decodificación de pipelines nativos `0x218` (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controla pases de optimización DXIL (`=0` los desactiva para diagnóstico). |
 | `EPHEMERAL_SHADER_TRACE` | Lista de hashes hexadecimales de 16 caracteres separados por coma para trazar la traducción DXIL de shaders concretos. |
@@ -93,9 +93,10 @@ Cuando se ejecuta `Ephemeral.exe play <exe-del-juego>`, el runtime corre el tít
 | `EPHEMERAL_TEXTURE_STAGE_MB` | Límite manual en MiB por cuadro para subir texturas del heap. |
 | `EPHEMERAL_BAKE_TEXTURES_MS` / `EPHEMERAL_BAKE_SOURCES_ONLY` | Controlan el presupuesto de tiempo y preparación previa de fuentes en pases *bake*. |
 | `EPHEMERAL_VRAM_MARGIN_MB` | Margen de reserva en VRAM local (por defecto `300` MiB en GPUs discretas <= 10 GiB; `0` restaura la política previa). |
+| `EPHEMERAL_SHARED_TEXTURE_CAP_MB` | Tope manual en MiB para el uso compartido L0 (RAM del host) al desbordar texturas fuera de VRAM (por defecto escala según la RAM física total: `0` en `<= 10 GiB`, hasta `3 GiB` en `<= 14 GiB`, hasta `5 GiB` en `< 20 GiB`). |
 | `EPHEMERAL_CARD_REHASH_RUNS` | Con `=1` (activo por defecto) re-hashea bloques enviados para omitir reenvíos sin cambios; `=0` lo desactiva. |
 | `EPHEMERAL_CARD_PASS_TIME` / `EPHEMERAL_CARD_PASS_SPLIT` | Activan sondas de tiempo para medir copias, hashes y comparaciones de memoria en CPU. |
-| `EPHEMERAL_IDLE_LISTS` | Límite de listas de comandos inactivas retenidas (por defecto `512`). |
+| `EPHEMERAL_IDLE_LISTS` | Límite de listas de comandos inactivas retenidas (por defecto `512`, o `256`/`128` con `< 20 GiB`/`<= 10 GiB` de RAM). |
 | `EPHEMERAL_NULL_MAGENTA` | Con `=1`, rellena con magenta ciertas vistas SRV 2D nulas para diagnóstico visual. |
 | `EPHEMERAL_TEXTURE_TRACE` | Traza eventos de página y mip para un rango `dirección+longitud` en hexadecimal. |
 

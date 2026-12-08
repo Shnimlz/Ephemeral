@@ -6,6 +6,7 @@ Las referencias de código de Ephemeral son VIctory-xmem, victory-low-end y vict
 | --- | --- | --- |
 | VIctory-xmem, copia local en `~/Github/refs/VIctory-xmem` | `241c79e303e197dc0184323fbf0cd8dc82a3eb6e` | Cálculo de `layout` de `crates/victory-hle/src/modules/xmem.rs`. Conserva la codificación de alineación y la detección de desbordamiento bajo `xmem_layout`. Despacho nombre/ordinal y búsqueda restringida a System32 de `crates/victory-hle/src/host.rs`, con una caché local al diagnóstico y liberación de cada referencia cargada. |
 | [victory-low-end](https://github.com/caiocpl/victory-low-end) | `738b5f9cc39e2fb17dcf92494efc1ef430f03ba3` | Regla de `card_bytes` de `crates/victory-gpu/src/shadow.rs`. En `copy_capacity`, el llamador decide la política y un tamaño que no contiene los datos produce error. |
+| [victory-rx580](https://github.com/bymsec/victory-rx580) | `ef7507c0ca2a18300cad3386d7b6c605e6863c93` | Dispersión de turnos de hashing para texturas vigiladas (`turn_bucket` / `tex_turn_spread`) en `crates/victory-gpu/src/texture.rs`, adaptada a `crates/gpu/src/texture.rs` con `EPHEMERAL_TEX_TURN_SPREAD`. |
 
 Las tres fuentes declaran GPL-3.0-or-later. Ephemeral distribuye el código derivado bajo esa licencia y conserva el texto en `LICENSE`. Conserva los avisos de cada archivo y registra aquí la revisión, la ruta y los cambios en cada port.
 
