@@ -72,6 +72,7 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_SHADER_OPT` | Controls DXIL optimization passes (`=0` disables them for debugging). |
 | `EPHEMERAL_SHADER_TRACE` | Comma-separated 16-char hex shader hashes to trace DXIL translation for specific shaders. |
 | `EPHEMERAL_SHADER_EXPERIMENTAL` | With `=1`, routes shader translation through `crates/shader-exp` (`ephemeral-shader-exp`) using an isolated cache key so stable `crates/shader/` caches stay untouched. |
+| `EPHEMERAL_TABLE_SLOT_WORDS` | Under `EPHEMERAL_SHADER_EXPERIMENTAL=1`, enables format words in `SLOT_STRIDES` for 16-bit typed views read through descriptor tables (`RootType::Table`); `=0` disables it as a control. |
 | `EPHEMERAL_TEST_UNITY_EXPOSURE` / `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` | With `=1`, force unity exposure or zero bloom in composite shader `6318f669e4f17d65` for diagnostics. |
 
 ### Mesh Fallback (`mesh=false`), AMD & Lighting

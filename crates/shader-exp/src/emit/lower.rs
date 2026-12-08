@@ -1371,6 +1371,18 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("EPHEMERAL_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// Experimental (`crates/shader-exp`): a 16-bit typed access (`_d16`) of a
+/// buffer view the program reads through a descriptor table asks the host's
+/// table by heap slot for the view's format kind, as one of a view picked from
+/// the heap does ([`Lower::integer_view`]). Ported from `victory-rx580`
+/// `e95a569` (`VIctory-Drumroll` `9577fe7` + `1a41ae0`, GPL-3.0-or-later).
+/// Active by default in `shader-exp`; set `EPHEMERAL_TABLE_SLOT_WORDS=0` to
+/// disable as a control.
+pub fn table_slot_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_TABLE_SLOT_WORDS").is_none_or(|v| v != "0"))
+}
+
 thread_local! {
     /// Whether pixel programs translate for the console's sample mask ([`with_pixel_mask`]).
     static PIXEL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -8906,7 +8918,7 @@ impl<'a> Lower<'a> {
     /// `ResourceHeap`): read from the host's table by heap slot in the
     /// current block.
     fn slot_stride(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let word = self.slot_word(src)?;
+        let word = self.slot_word(src, false)?;
         Ok(word.map(|word| {
             let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
             self.s.m.bin(self.cur, Bin::And, word, bits)
@@ -8914,10 +8926,11 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether the typed buffer view `src` names is one of an integer format,
-    /// and whether a signed one, as [`Self::slot_stride`] (`None`: a view the
-    /// program does not pick from the heap).
+    /// and whether a signed one, as [`Self::slot_stride`], and with
+    /// [`table_slot_words`] of a view in a table too (`None`: a view the host's
+    /// table by heap slot does not describe).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
+        let Some(word) = self.slot_word(src, table_slot_words())? else {
             return Ok(None);
         };
         let c = self.cur;
@@ -8932,7 +8945,7 @@ impl<'a> Lower<'a> {
 
     /// The host's word for the buffer view `src` names: its stride and
     /// format kind ([`super::shader::SLOT_STRIDES`]).
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+    fn slot_word(&mut self, src: &Source, tables: bool) -> Result<Option<V>, Why> {
         let Source::Loaded { load, first } = src else {
             return Ok(None);
         };
@@ -8940,7 +8953,9 @@ impl<'a> Lower<'a> {
             .scalar
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
+            .is_some_and(|p| {
+                p.root == RootType::ResourceHeap || (tables && p.root == RootType::Table)
+            });
         if !heap {
             return Ok(None);
         }

@@ -1525,6 +1525,16 @@ fn view_kind(view: &View) -> u32 {
     }
 }
 
+/// The dword of the table of element strides for a dynamic slot that shows
+/// `view` ([`HostHeap::table_word`]): its stride with its format kind; 0 for
+/// what is no buffer view (a constant buffer too).
+fn slot_word(view: &View) -> u32 {
+    if matches!(view, View::Constant(..)) {
+        return 0;
+    }
+    view_stride(view).map_or(0, |stride| stride | view_kind(view))
+}
+
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
@@ -2180,6 +2190,26 @@ impl HostHeap {
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
         self.strides.as_ref().map(|s| &s.0)
+    }
+
+    /// Enters `word` ([`slot_word`]) for dynamic slot `index` in the table of
+    /// element strides when `EPHEMERAL_SHADER_EXPERIMENTAL=1` and
+    /// `EPHEMERAL_TABLE_SLOT_WORDS!=0`.
+    #[inline]
+    fn table_word(&self, index: u32, word: u32) {
+        if index < self.count
+            || !crate::shader_cache::experimental()
+            || !ephemeral_shader_exp::emit::table_slot_words()
+        {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < ephemeral_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapped strides buffer; shaders only read this
+            // dword while the caller owns the dynamic slot until flight completion.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -3464,6 +3494,7 @@ impl HostHeap {
         } else {
             make_twinned(view, self.at(index), self.twin(index))
         };
+        self.table_word(index, if kept.is_some() { slot_word(view) } else { 0 });
         // (As `unmake`.)
         let stand_in = if kept.is_none() {
             neutral_for(view, self.at(index))
@@ -3518,6 +3549,7 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                let word = slot_word(&view);
                 views.made.insert(
                     words,
                     ListView {
@@ -3526,10 +3558,12 @@ impl HostHeap {
                         twin,
                         kept,
                         listed,
+                        word,
                     },
                 );
             }
             let made = &views.made[&words];
+            self.table_word(index, made.word);
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -3566,6 +3600,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.table_word(index, 0);
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -7547,6 +7582,8 @@ struct ListView {
     twin: bool,
     kept: Kept,
     listed: Listed,
+    /// Its dword in the table of element strides ([`slot_word`]).
+    word: u32,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record

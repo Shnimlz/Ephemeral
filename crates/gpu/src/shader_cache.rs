@@ -129,6 +129,11 @@ fn build() -> [u8; 32] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
         // And which clean-up passes ran over the translated code.
+        if exp {
+            mix_switch(&mut bytes, "EPHEMERAL_TABLE_SLOT_WORDS", |n| {
+                std::env::var_os(n)
+            });
+        }
         let shader_opt = if exp {
             ephemeral_shader_exp::emit::shader_opt()
         } else {

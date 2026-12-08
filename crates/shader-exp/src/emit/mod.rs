@@ -126,7 +126,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::{
     heap_first_lane, host_barycentrics, host_settings, set_host_amd, set_host_barycentrics,
-    set_host_max_wave, set_host_rdna, with_pixel_mask,
+    set_host_max_wave, set_host_rdna, table_slot_words, with_pixel_mask,
 };
 pub use rect::{barycentric_gs, needs_barycentric_gs, rect_list_gs};
 pub use sampler::StaticSampler;
