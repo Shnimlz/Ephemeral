@@ -70,6 +70,8 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_PIPELINE_STACK_MIB` | Stack size in MiB for pipeline compiler threads (default `64`). |
 | `EPHEMERAL_NATIVE_COMPUTE` | With `=1`, enables `0x218` native pipeline decoding (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controls DXIL optimization passes (`=0` disables them for debugging). |
+| `EPHEMERAL_SHADER_TRACE` | Comma-separated 16-char hex shader hashes to trace DXIL translation for specific shaders. |
+| `EPHEMERAL_TEST_UNITY_EXPOSURE` / `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` | With `=1`, force unity exposure or zero bloom in composite shader `6318f669e4f17d65` for diagnostics. |
 
 ### Mesh Fallback (`mesh=false`), AMD & Lighting
 | Variable | Purpose |
@@ -103,6 +105,10 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_SKIP_INT3` | With `=1`, skips the diagnostic `int3` at RVA `0x3e42541` (off by default). |
 | `EPHEMERAL_STACKS` | Comma-separated timestamps in seconds (e.g. `130,155,180`) to dump thread stacks to the log. |
 | `EPHEMERAL_D3D12_DEBUG` / `EPHEMERAL_D3D12_DRED` | Enable D3D12 debug layer or DRED on the host. |
+| `EPHEMERAL_COMPOSITE_PROBE` | With `=1` (in `--features diagnostics` builds), probes up to 24 draws of composite shader `6318f669e4f17d65` on captured frames. |
+| `EPHEMERAL_AUTO_START` | With `=1` in `local/play.sh`, sends an A-button pulse after the first capture. |
+| `EPHEMERAL_AUTO_START_DELAY` | Seconds to wait after the first capture before the A pulse (default `8`). |
+| `EPHEMERAL_AUTO_FRAME` | Seconds between automatic capture requests in `local/play.sh` (`0`: disabled). |
 | `PLAY_TIMEOUT` | Timeout passed to `timeout` by `local/play.sh` (e.g. `4h`, `5m`). |
 | `PLAY_TRACE` | With `=1`, enables extended tracing in `local/play.sh` (DirectStorage and early 3D frames). |
 | `PLAY_CAPTURE_ON` | Passes `EPHEMERAL_CAPTURE_ON=1` from `local/play.sh`. |

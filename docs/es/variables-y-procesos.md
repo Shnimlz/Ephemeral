@@ -70,6 +70,8 @@ Cuando se ejecuta `Ephemeral.exe play <exe-del-juego>`, el runtime corre el tít
 | `EPHEMERAL_PIPELINE_STACK_MIB` | Tamaño de pila en MiB para los hilos compiladores de pipelines (por defecto `64`). |
 | `EPHEMERAL_NATIVE_COMPUTE` | Con `=1`, habilita decodificación de pipelines nativos `0x218` (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controla pases de optimización DXIL (`=0` los desactiva para diagnóstico). |
+| `EPHEMERAL_SHADER_TRACE` | Lista de hashes hexadecimales de 16 caracteres separados por coma para trazar la traducción DXIL de shaders concretos. |
+| `EPHEMERAL_TEST_UNITY_EXPOSURE` / `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` | Con `=1`, fuerzan exposición unitaria o *bloom* cero en el shader composite `6318f669e4f17d65` para diagnóstico. |
 
 ### Fallback Mesh (`mesh=false`), AMD y Iluminación
 | Variable | Qué hace |
@@ -103,6 +105,10 @@ Cuando se ejecuta `Ephemeral.exe play <exe-del-juego>`, el runtime corre el tít
 | `EPHEMERAL_SKIP_INT3` | Con `=1`, omite el `int3` diagnóstico en RVA `0x3e42541` (desactivado por defecto). |
 | `EPHEMERAL_STACKS` | Lista de segundos separados por coma (ej. `130,155,180`) para volcar pilas de hilos al log. |
 | `EPHEMERAL_D3D12_DEBUG` / `EPHEMERAL_D3D12_DRED` | Activan capa de validación D3D12 o DRED en el host. |
+| `EPHEMERAL_COMPOSITE_PROBE` | Con `=1` (en compilación con `--features diagnostics`), sondea hasta 24 *draws* del shader composite `6318f669e4f17d65` en cuadros capturados. |
+| `EPHEMERAL_AUTO_START` | Con `=1` en `local/play.sh`, envía un pulso de A después de la primera captura. |
+| `EPHEMERAL_AUTO_START_DELAY` | Segundos de espera tras la primera captura antes del pulso de A (`8` por defecto). |
+| `EPHEMERAL_AUTO_FRAME` | Segundos entre solicitudes automáticas de captura en `local/play.sh` (`0`: desactivado). |
 | `PLAY_TIMEOUT` | Límite de tiempo pasado a `timeout` en `local/play.sh` (ej. `4h`, `5m`). |
 | `PLAY_TRACE` | Con `=1`, habilita trazas extendidas en `local/play.sh` (DirectStorage y primeros cuadros 3D). |
 | `PLAY_CAPTURE_ON` | Pasa `EPHEMERAL_CAPTURE_ON=1` desde `local/play.sh`. |

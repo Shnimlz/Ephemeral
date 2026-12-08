@@ -847,13 +847,13 @@ impl Work for Job {
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
                 for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
+                    if !crate::host::late_signal(fence as This, value) {
                         crate::fence::set(fence as This, value);
                     }
                 }
             }
             Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
+                if !crate::host::late_signal(fence as This, value) {
                     crate::fence::set(fence as This, value);
                 }
             }
@@ -1199,7 +1199,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
-        if !crate::host::late_signal(fence, value) {
+        if !crate::host::late_signal(fence as This, value) {
             crate::fence::set(fence as This, value);
         }
     });

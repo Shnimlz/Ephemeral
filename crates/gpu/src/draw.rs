@@ -3794,6 +3794,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        note_frame_shader("dispatch", p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -4332,6 +4333,7 @@ impl State {
         let Some((compute, layout)) = &p.mesh_compute else {
             return false;
         };
+        note_frame_shader("mesh-compute", p);
         if groups == 0 || groups > 65_535 {
             return false;
         }
@@ -5199,7 +5201,40 @@ impl State {
         }
         made
     }
+}
 
+/// Logs each unique `(kind, pipeline)` once per captured frame when
+/// `EPHEMERAL_FRAME_SHADERS=1` is set.
+fn note_frame_shader(kind: &'static str, p: &HostPipeline) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("EPHEMERAL_FRAME_SHADERS")) {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    if !crate::capture::listed(frame) {
+        return;
+    }
+    static SEEN: Mutex<Option<(u64, HashSet<(&'static str, String)>)>> = Mutex::new(None);
+    let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (seen_frame, set) = guard.get_or_insert_with(|| (u64::MAX, HashSet::new()));
+    if *seen_frame != frame {
+        *seen_frame = frame;
+        set.clear();
+    }
+    if set.insert((kind, p.name.clone())) {
+        tracing::info!(
+            target: "ephemeral_gpu::capture",
+            frame,
+            kind,
+            pipeline = %p.name,
+            "frame shader"
+        );
+    }
+}
+
+impl State {
     /// The first draws, at debug level: what they bind and read
     /// (diagnostics builds).
     #[cfg(feature = "diagnostics")]
@@ -5647,6 +5682,7 @@ impl State {
             None => None,
         };
         if kind == MESH && p.mesh_compute.is_some() {
+            note_frame_shader("indirect-mesh-compute", p);
             self.window = None;
             self.batch = None;
             args.refresh(list, arguments, len);
@@ -5681,6 +5717,15 @@ impl State {
             why("mesh draws are switched off (EPHEMERAL_MESH_TEST=skip)");
             return unrun(kind, Unrun::MeshOff);
         }
+        note_frame_shader(
+            match kind {
+                DISPATCH => "indirect-dispatch",
+                MESH => "indirect-mesh",
+                DRAW => "indirect-draw",
+                _ => "indirect-indexed",
+            },
+            p,
+        );
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place ([`in_place_order`]): clamped alone, right before
         // their execution, after a wait for every earlier shader write.
