@@ -13,7 +13,10 @@ Based on `a7eb115`, ported from `larp` (`bf53ca5..7e48417`) without modifying `c
 - **XMA audio (`4869b47`)** in [xma.rs](../../crates/formats/src/xma.rs): `next_frame` stops scanning on the `0x7fff` end-of-packet sentinel.
 - **Static TLS (`5e6f497`)** in [tls.rs](../../crates/loader/src/tls.rs): `patch` checks `i32::try_from(rel)` before patching and `redirect` restores protection and flushes the instruction cache on failure.
 - **Captured-frame shader probe (`EPHEMERAL_FRAME_SHADERS=1`)** in [draw.rs](../../crates/gpu/src/draw.rs#L5207-L5235): `note_frame_shader` logs each unique `dispatch`, `mesh-compute`, and `indirect-*` pipeline once per captured frame.
-- **Environment variable docs** updated in [variables-and-processes.md](variables-and-processes.md) and [variables-y-procesos.md](../es/variables-y-procesos.md).
+- **Experimental shader path (`EPHEMERAL_SHADER_EXPERIMENTAL=1`)** in [crates/shader-exp](../../crates/shader-exp): includes `table_slot_words` (`victory-rx580` `e95a569`, control `EPHEMERAL_TABLE_SLOT_WORDS=0`), `pure_directory` (`victory-rx580` `4209798`, control `EPHEMERAL_PURE_DIRECTORY=0`), and nearest-rounded `v_rcp_f32` before quantization (`rcp_quantized` / `rcp_rounded` from `larp` `9b3d8db`).
+- **Opt-in HLSL shader replacements (`EPHEMERAL_SHADER_REPLACE=1`)** in [shader_replace.rs](../../crates/gpu/src/shader_replace.rs): loads compiled `<hash>.<stage>.dxil` via `/usr/bin/dxc` (`1.10.2611.19`) from `<exe_dir>/shader-replace`; on Linux/RADV with `RADV_DEBUG=wave64`, enables `EPHEMERAL_SHADER_REPLACE_ANY_WAVE` automatically.
+- **Watched texture turn spread (`EPHEMERAL_TEX_TURN_SPREAD`)** in [texture.rs](../../crates/gpu/src/texture.rs) (`victory-rx580` `ef7507c`) and **atomic dynamic descriptor retirement (`give_back`)** in [descriptor/host.rs](../../crates/gpu/src/descriptor/host.rs) (`larp-amd` `c7d9aa1`).
+- **Variables and reference docs** updated in [variables-and-processes.md](variables-and-processes.md), [variables-y-procesos.md](../es/variables-y-procesos.md), [references.md](references.md), and [referencias.md](../es/referencias.md).
 
 ### Runs of the day (RX 5500, Wine 11.23 + VKD3D-Proton `020fc9441762f67+`, `mesh=false`)
 
@@ -27,6 +30,8 @@ Based on `a7eb115`, ported from `larp` (`bf53ca5..7e48417`) without modifying `c
 | `20261208-073642-67ovNE` / `20261208-074541-weEHcZ` | `amd-ge-nobloom`, `LATE_WAIT=0`, `MESH_BATCHES=1`, `AUTO_START_DELAY=120` | Stable >12 min; `0 being made`, `0` dropped draws, **2.6–2.7 FPS** (`377.2 ms/frame`, `4,411` draws/frame), texture queue steady at `~585 waiting`. |
 | `20261208-080447-NhTwIj` | `amd-ge-nobloom`, `TEXTURE_STAGE_MB=512` | Sharp textures (`100,853` uploaded, `5,956 MB`); mouth/jaw distortion persists. |
 | `20261208-081344-QnJTPy` | `amd-ge-rtmiss`, `RT_MISS=1`, `ZERO_COMPOSITE_BLOOM=1`, `STAGE_MB=512` | Skips ~382 `ray-traced skin` dispatches/frame; GPU drops to **`141–159 ms`** and rises to **3.9–4.2 FPS** (`238–253 ms/frame`); mouth distortion unchanged, ruling out RT as the cause. |
+| `20261208-114532-YtWetE` | `amd-ge-rtmiss`, `RADV_DEBUG=wave64`, `SHADER_EXPERIMENTAL=1`, `SHADER_REPLACE=1`, `TABLE_SLOT_WORDS=0` | `usable=21 refused=0` (18 replacements loaded); clean `frame-4595.png` without `wave32` striping, **3.0 FPS** (`199.9 ms` GPU at `5,198` draws/frame, with active dumps); mouth remains distorted (those HLSLs are lighting/RT). |
+| `20261208-120704-eXO6oA` | `amd-ge-rtmiss`, `EPHEMERAL_MESH_INDEXED_EXP=1` (tested & reverted) | **1.8 FPS** (`329.7–338.0 ms` GPU) and stretched triangles in `frame-4512.png`; experimental path removed after the test. |
 
 **Next step:** run `Ephemeral.exe play <game-exe>` (or an untracked local launcher under `local/`) with `EPHEMERAL_RT_MISS=1`, `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM=1`, `EPHEMERAL_RELAY=0`, `EPHEMERAL_LATE_WAIT=0`, `EPHEMERAL_CAPTURE_ON=<path-to-capture-frame.request>`, and `EPHEMERAL_FRAME_SHADERS=1`, then trigger a capture during a cutscene showing the distorted mouth to inspect the compute and mesh shader hashes logged. *(Note: the `local/amd-ge-*` and `local/runs/` paths listed above are local untracked test directories outside Git.)*
 

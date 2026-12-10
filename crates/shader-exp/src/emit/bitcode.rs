@@ -226,6 +226,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Loads of tables nothing the program does changes while it runs (the
+    /// guest page directory): the optimiser reuses them like arithmetic.
+    pure_loads: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -384,6 +387,17 @@ impl Module {
         {
             self.tags.insert(i, tag);
         }
+    }
+
+    /// Marks `v` (a load) as reading the same value throughout the program's run.
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
+        }
+    }
+
+    pub(crate) fn is_pure_load(&self, i: u32) -> bool {
+        !self.pure_loads.is_empty() && self.pure_loads.contains(&i)
     }
 
     pub fn new_block(&mut self) -> usize {

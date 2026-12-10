@@ -55,6 +55,7 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub mesh_cs: Option<super::MeshAsCompute>,
+    pub vs_mesh: bool,
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
@@ -372,6 +373,8 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh as vertex shader: the group id its slot holds.
+    vs_group: Option<V>,
     mesh_group: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
@@ -1966,16 +1969,79 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut vs_ids: Option<(V, V)> = None;
         if let StageIo::Ms(ms) = &x.native.io {
-            s.mesh_cs = super::MESH_COMPUTE.get();
-            s.prims = x.prims.clone();
-            s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
-            s.mesh = Some(super::shader::Mesh {
-                max_vertices: ms.max_vertices,
-                max_primitives: ms.max_primitives,
-                topology: ms.topology,
-            });
+            if super::MESH_VS.get() {
+                s.vs_mesh = true;
+                s.threads = Some([ms.threads, 1, 1]);
+                s.mesh = Some(super::shader::Mesh {
+                    max_vertices: ms.max_vertices,
+                    max_primitives: ms.max_primitives,
+                    topology: ms.topology,
+                });
+                s.inputs = vec![super::container::SigElement {
+                    name: "SV_VertexID".into(),
+                    index: 0,
+                    kind: 1,
+                    comp: 5,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 1,
+                    usage: 1,
+                    half: false,
+                }];
+                let (e, i32t, iu, z, c0, k2, four, mask1) = (
+                    s.entry,
+                    s.t.i32,
+                    s.m.undef(s.t.i32),
+                    s.m.i32(0),
+                    s.m.i8(0),
+                    s.m.i32(2),
+                    s.m.i32(4),
+                    s.m.i8(1),
+                );
+                let vid = s.op(e, "loadInput.i32", Attr::ReadNone, i32t, 4, &[z, z, c0, iu]);
+                let indices = s.root_uav_handle(super::shader::SLOT_MESH_INDICES);
+                let vid_byte = s.m.bin(e, Bin::Shl, vid, k2);
+                let idx_r = s.op(
+                    e,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[indices, vid_byte, iu, mask1, four],
+                );
+                let idx_f = s.m.extract(e, idx_r, 0);
+                let idx = s.m.cast(e, Cast::Bitcast, idx_f, i32t);
+                let shift = ms.max_vertices.max(1).next_power_of_two().trailing_zeros();
+                let (sh, msk) = (s.m.i32(shift), s.m.i32((1 << shift) - 1));
+                let slot = s.m.bin(e, Bin::LShr, idx, sh);
+                let thread = s.m.bin(e, Bin::And, idx, msk);
+                let at = s.m.bin(e, Bin::Shl, slot, k2);
+                let verts = s.root_uav_handle(super::shader::SLOT_MESH_VERTICES);
+                let gid_r = s.op(
+                    e,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[verts, at, iu, mask1, four],
+                );
+                let gid_f = s.m.extract(e, gid_r, 0);
+                let gid = s.m.cast(e, Cast::Bitcast, gid_f, i32t);
+                vs_ids = Some((thread, gid));
+            } else {
+                s.mesh_cs = super::MESH_COMPUTE.get();
+                s.prims = x.prims.clone();
+                s.threads = Some([ms.threads, 1, 1]);
+                s.lds_dwords = ms.lds_bytes.div_ceil(4);
+                s.mesh = Some(super::shader::Mesh {
+                    max_vertices: ms.max_vertices,
+                    max_primitives: ms.max_primitives,
+                    topology: ms.topology,
+                });
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -2103,7 +2169,8 @@ impl<'a> Lower<'a> {
             halves,
             mirror,
             wave_base: None,
-            flat: None,
+            flat: vs_ids.map(|v| v.0),
+            vs_group: vs_ids.map(|v| v.1),
             mesh_group: None,
             no_barrier,
             fence_only,
@@ -2872,6 +2939,20 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if self.vs_group.is_some()
+            && (self.s.meets
+                || self.s.wave_size.is_some()
+                || !self.x.prims.is_empty()
+                || self
+                    .s
+                    .mesh
+                    .is_some_and(|m| m.max_vertices > 512 || m.topology != 2))
+        {
+            return Err(unsupported(
+                0,
+                "mesh as vertex shader: its threads meet, write memory, or use primitive outputs",
+            ));
+        }
         if self.s.pixel && self.s.inputs.iter().any(super::bary_gs::synthetic) {
             self.compact_barycentric_inputs().map_err(Stop::Fail)?;
         }
@@ -2890,11 +2971,17 @@ impl<'a> Lower<'a> {
             .map(|mesh| super::MeshAsCompute {
                 max_vertices: mesh.max_vertices,
                 max_primitives: mesh.max_primitives,
-                vertex_dwords: mesh_vertex_dwords(&self.s.outputs),
+                vertex_dwords: if super::MESH_IDX.get() {
+                    0
+                } else {
+                    mesh_vertex_dwords(&self.s.outputs)
+                },
             });
+        let vs_mesh = self.s.vs_mesh;
         Ok(Lowered {
             wave_size,
             mesh_cs,
+            vs_mesh,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -3169,6 +3256,20 @@ impl<'a> Lower<'a> {
 
     /// A component of a compute thread or group id, read in the entry block.
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
+        // Mesh as vertex shader: group and thread from the vertex index (one dimension).
+        if let (Some(g), Some(t), StageIo::Ms(ms)) = (self.vs_group, self.flat, &self.x.native.io) {
+            let e = self.s.entry;
+            return Val::I32(match (opcode, c) {
+                (94, 0) => g,
+                (95, 0) => t,
+                (93, 0) => {
+                    let n = self.s.m.i32(ms.threads);
+                    let first = self.s.m.bin(e, Bin::Mul, g, n);
+                    self.s.m.bin(e, Bin::Add, first, t)
+                }
+                _ => self.s.m.i32(0),
+            });
+        }
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
             self.s
@@ -3841,6 +3942,9 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        if super::pure_directory() {
+            self.s.m.mark_pure(entry);
+        }
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
@@ -5789,6 +5893,10 @@ impl<'a> Lower<'a> {
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
+        // Mesh as vertex shader: no counts and no primitives (the compute pass has them).
+        if self.vs_group.is_some() {
+            return Ok(());
+        }
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
@@ -5848,6 +5956,39 @@ impl<'a> Lower<'a> {
             self.mesh_indices(index, [z, z, z]);
             self.end_guarded(at, &[]);
         }
+        // Mesh as vertex shader: the slot's group id, for its vertex shader.
+        if super::MESH_IDX.get() {
+            let c = self.cur;
+            let t0 = self.s.m.cmp(c, pred::EQ, flat, z);
+            let at = self.begin_guarded(Some(t0));
+            let g = self.mesh_group();
+            let k2 = self.s.m.i32(2);
+            let byte = self.s.m.bin(self.cur, Bin::Shl, g, k2);
+            let gid = self.title_group_id(0);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let four = self.s.m.i32(4);
+            let mask1 = self.s.m.i8(1);
+            let args = [
+                self.s.root_uav_handle(super::shader::SLOT_MESH_VERTICES),
+                byte,
+                iu,
+                gid,
+                iu,
+                iu,
+                iu,
+                mask1,
+                four,
+            ];
+            self.s.op(
+                self.cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &args,
+            );
+            self.end_guarded(at, &[]);
+        }
         Ok(())
     }
 
@@ -5869,7 +6010,17 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        let base = self.s.m.bin(c, Bin::Mul, g, mv);
+        let base = if super::MESH_IDX.get() {
+            let shift = mesh
+                .max_vertices
+                .max(1)
+                .next_power_of_two()
+                .trailing_zeros();
+            let sh = self.s.m.i32(shift);
+            self.s.m.bin(c, Bin::Shl, g, sh)
+        } else {
+            self.s.m.bin(c, Bin::Mul, g, mv)
+        };
         let at = self.s.m.bin(c, Bin::Mul, g, mp);
         let at = self.s.m.bin(c, Bin::Add, at, prim);
         let k12 = self.s.m.i32(12);
@@ -5922,6 +6073,11 @@ impl<'a> Lower<'a> {
 
     /// Group ID visible to the title shader, including the batch's X offset.
     fn title_group_id(&mut self, axis: u8) -> V {
+        if let Some(g) = self.vs_group
+            && axis == 0
+        {
+            return g;
+        }
         if self.s.mesh_cs && axis == 0 {
             let local = self.mesh_group();
             let base = self.host_word(RootType::Other(super::shader::USER_MESH_GROUP_BASE), 0, 0);
@@ -9797,10 +9953,19 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
-                // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
+                // The host's f32 divide is not exact (D3D allows 2.5 ULP); where
+                // a rounding to a whole number reads the reciprocal soon after
+                // (`rcp_quantized`), round it to nearest (`rcp_rounded`), leaving
+                // `v_rcp_iflag_f32` (the integer divide estimate) alone.
+                // Ported from `larp` `9b3d8db` (PR #3251, GPL-3.0-or-later) into `shader-exp`.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
+                    self.rcp_rounded(a, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -10222,10 +10387,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readfirstlane_b32"
-                if inst
-                    .writes
-                    .first()
-                    .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
+                if self.vs_group.is_some()
+                    || inst
+                        .writes
+                        .first()
+                        .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
             {
                 // A waterfall loop's read of a descriptor dword: the lane's own.
                 let a = s(self, 0)?;
@@ -13017,23 +13183,7 @@ impl<'a> Lower<'a> {
             return false;
         }
         let p = self.x.p;
-        let (phis, insts) = self.readers.get_or_insert_with(|| {
-            let mut phis: HashMap<Value, Vec<Value>> = HashMap::new();
-            let mut insts: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
-            for (b, blk) in p.blocks.iter().enumerate() {
-                for phi in &blk.phis {
-                    for &v in &phi.args {
-                        phis.entry(v).or_default().push(phi.value);
-                    }
-                }
-                for (i, u) in blk.insts.iter().enumerate() {
-                    for &(_, v) in &u.reads {
-                        insts.entry(v).or_default().push((b, i));
-                    }
-                }
-            }
-            (phis, insts)
-        });
+        let (phis, insts) = self.readers_map();
         let mut seen = HashSet::new();
         let mut work = Vec::new();
         for k in 0..count {
@@ -13081,6 +13231,137 @@ impl<'a> Lower<'a> {
             }
         }
         saw_int
+    }
+
+    /// Shared lazy map of value readers (`phis`, `insts`) in `self.x.p`.
+    fn readers_map(
+        &mut self,
+    ) -> &(
+        HashMap<Value, Vec<Value>>,
+        HashMap<Value, Vec<(usize, usize)>>,
+    ) {
+        let p = self.x.p;
+        self.readers.get_or_insert_with(|| {
+            let mut phis: HashMap<Value, Vec<Value>> = HashMap::new();
+            let mut insts: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for phi in &blk.phis {
+                    for &v in &phi.args {
+                        phis.entry(v).or_default().push(phi.value);
+                    }
+                }
+                for (i, u) in blk.insts.iter().enumerate() {
+                    for &(_, v) in &u.reads {
+                        insts.entry(v).or_default().push((b, i));
+                    }
+                }
+            }
+            (phis, insts)
+        })
+    }
+
+    /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
+    /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
+    /// moves, selects and phis count none.
+    ///
+    /// Ported from `larp` `9b3d8db` (PR #3251, GPL-3.0-or-later).
+    fn rcp_quantized(&mut self, inst: &Inst) -> bool {
+        let p = self.x.p;
+        let (phis, insts) = self.readers_map();
+        let mut best: HashMap<Value, u32> = HashMap::new();
+        let mut work: Vec<(Value, u32)> = inst
+            .writes
+            .iter()
+            .filter(|w| matches!(w.0, Reg::V(_)))
+            .map(|w| (w.1, 0))
+            .collect();
+        while let Some((val, depth)) = work.pop() {
+            if best.get(&val).is_some_and(|&d| d <= depth) {
+                continue;
+            }
+            best.insert(val, depth);
+            for &phi in phis.get(&val).into_iter().flatten() {
+                work.push((phi, depth));
+            }
+            for &(b, i) in insts.get(&val).into_iter().flatten() {
+                let u = &p.blocks[b].insts[i];
+                let operands = crate::ir::operand_reads(p, u);
+                let regs: Vec<Reg> = u
+                    .reads
+                    .iter()
+                    .filter(|rd| rd.1 == val && operands.contains(&rd.0))
+                    .map(|rd| rd.0)
+                    .collect();
+                if regs.is_empty() {
+                    continue;
+                }
+                if RCP_QUANTIZERS.contains(&u.name()) {
+                    return true;
+                }
+                let next = if is_type_neutral_passthrough(u, &regs) {
+                    depth
+                } else if RCP_CARRIERS.contains(&u.name()) && depth < RCP_QUANT_DEPTH {
+                    depth + 1
+                } else {
+                    continue;
+                };
+                for &(wr, w) in &u.writes {
+                    if matches!(wr, Reg::V(_) | Reg::S(_)) {
+                        work.push((w, next));
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
+    /// to nearest. `a` outside exponents `1..=RCP_EXP_MAX` keeps `r` as is.
+    ///
+    /// Ported from `larp` `9b3d8db` (PR #3251, GPL-3.0-or-later).
+    fn rcp_rounded(&mut self, a: V, r: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let ab = self.as_int(a);
+        let r0 = self.as_int(r);
+        let (frac, hidden) = (k(self, 0x7F_FFFF), k(self, 0x80_0000));
+        let (zero, one, k23, k255) = (k(self, 0), k(self, 1), k(self, 23), k(self, 255));
+        let ma = self.s.m.bin(c, Bin::And, ab, frac);
+        let ma = self.s.m.bin(c, Bin::Or, ma, hidden);
+        let e = self.s.m.bin(c, Bin::LShr, ab, k23);
+        let e = self.s.m.bin(c, Bin::And, e, k255);
+        let e1 = self.s.m.bin(c, Bin::Sub, e, one);
+        let top = k(self, RCP_EXP_MAX - 1);
+        let normal = self.s.m.cmp(c, pred::IULE, e1, top);
+        let mr = self.s.m.bin(c, Bin::And, r0, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let (abs, exp) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000));
+        let inv = self.s.m.bin(c, Bin::And, r0, abs);
+        let inv = self.as_float(inv);
+        let scale = self.s.m.bin(c, Bin::And, ab, exp);
+        let scale = self.as_float(scale);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, scale);
+        let ulp = self.s.m.f32(0x3400_0000);
+        let inv = self.s.m.bin(c, Bin::Mul, inv, ulp);
+        let df = self.s.m.cast(c, Cast::SiToFp, d, self.s.t.f32);
+        let off = self.s.m.bin(c, Bin::Mul, df, inv);
+        let off = self.unary(26, off);
+        let off = self.s.m.cast(c, Cast::FpToSi, off, self.s.t.i32);
+        let rb = self.s.m.bin(c, Bin::Sub, r0, off);
+        let mr = self.s.m.bin(c, Bin::And, rb, frac);
+        let mr = self.s.m.bin(c, Bin::Or, mr, hidden);
+        let d = self.s.m.bin(c, Bin::Mul, ma, mr);
+        let d2 = self.s.m.bin(c, Bin::Shl, d, one);
+        let nma = self.s.m.bin(c, Bin::Sub, zero, ma);
+        let high = self.s.m.cmp(c, pred::SGT, d2, ma);
+        let down = self.s.m.select(c, high, one, zero);
+        let rb = self.s.m.bin(c, Bin::Sub, rb, down);
+        let low = self.s.m.cmp(c, pred::SLT, d2, nma);
+        let up = self.s.m.select(c, low, one, zero);
+        let rb = self.s.m.bin(c, Bin::Add, rb, up);
+        let rb = self.s.m.select(c, normal, rb, r0);
+        self.as_float(rb)
     }
 
     /// The direction a cube sample's face coordinates stand for: the
@@ -13848,7 +14129,14 @@ impl<'a> Lower<'a> {
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
-            return self.emit_indices(e, guard);
+            return if self.vs_group.is_some() {
+                Ok(())
+            } else {
+                self.emit_indices(e, guard)
+            };
+        }
+        if mesh && super::MESH_IDX.get() {
+            return Ok(());
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -14005,7 +14293,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (name, opcode) = match (mesh, primitive) {
+        let (name, opcode) = match (mesh && self.vs_group.is_none(), primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
@@ -14057,7 +14345,7 @@ impl<'a> Lower<'a> {
                 self.s.m.i8(col),
                 x,
             ];
-            if mesh {
+            if mesh && self.vs_group.is_none() {
                 args.push(self.mesh_thread());
             }
             let void = self.s.t.void;
@@ -15501,5 +15789,134 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+}
+
+/// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the reciprocal is
+/// near or below the smallest normal, where a host that flushes denormals can return zero.
+const RCP_EXP_MAX: u32 = 251;
+
+/// Operations whose result jumps by a whole number where a reciprocal one ULP off crosses it.
+const RCP_QUANTIZERS: &[&str] = &[
+    "v_ceil_f32",
+    "v_floor_f32",
+    "v_trunc_f32",
+    "v_rndne_f32",
+    "v_fract_f32",
+    "v_cvt_u32_f32",
+    "v_cvt_i32_f32",
+    "v_cvt_flr_i32_f32",
+    "v_cvt_rpi_i32_f32",
+];
+
+/// The most [`RCP_CARRIERS`] a reciprocal may pass through to a rounding and be corrected.
+const RCP_QUANT_DEPTH: u32 = 1;
+
+/// Float operations a reciprocal's error carries through on its way to a rounding.
+const RCP_CARRIERS: &[&str] = &[
+    "v_mul_f32",
+    "v_mul_legacy_f32",
+    "v_mac_f32",
+    "v_mac_legacy_f32",
+    "v_fmac_f32",
+    "v_fmac_legacy_f32",
+    "v_mad_f32",
+    "v_madak_f32",
+    "v_madmk_f32",
+    "v_mad_legacy_f32",
+    "v_fma_f32",
+    "v_fmaak_f32",
+    "v_fmamk_f32",
+    "v_fma_legacy_f32",
+    "v_add_f32",
+    "v_sub_f32",
+    "v_subrev_f32",
+    "v_min_f32",
+    "v_max_f32",
+];
+
+/// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
+#[cfg(test)]
+fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+    let e = a >> 23 & 0xFF;
+    if !(1..=RCP_EXP_MAX).contains(&e) {
+        return r;
+    }
+    let ma = a & 0x7F_FFFF | 0x80_0000;
+    let d = ma.wrapping_mul(r & 0x7F_FFFF | 0x80_0000) as i32;
+    let inv = f32::from_bits(r & 0x7FFF_FFFF)
+        * f32::from_bits(a & 0x7F80_0000)
+        * f32::from_bits(0x3400_0000);
+    let off = (d as f32 * inv).round_ties_even() as i32;
+    let rb = r.wrapping_sub(off as u32);
+    let d2 = (ma.wrapping_mul(rb & 0x7F_FFFF | 0x80_0000) << 1) as i32;
+    let t = ma as i32;
+    rb.wrapping_sub(u32::from(d2 > t))
+        .wrapping_add(u32::from(d2 < -t))
+}
+
+#[cfg(test)]
+mod rcp_tests {
+    use super::rcp_rounded_bits;
+
+    /// The rounded reciprocal, through f64: rounding twice is exact here (53 bits are more
+    /// than twice 24 and two).
+    fn rounded(a: f32) -> u32 {
+        ((1.0 / f64::from(a)) as f32).to_bits()
+    }
+
+    #[test]
+    fn a_quotient_a_few_ulps_off_is_moved_to_the_rounded_reciprocal() {
+        let mut values = vec![984.0f32, 992.0, 1000.0, 1.0, 2.0, 0.5, 3.0, 0.1, -7.3];
+        values.extend([1.0f32.next_up(), 2.0f32.next_down(), 2.0f32.next_up()]);
+        values.extend([
+            f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE * 1.5,
+            2.0f32.powi(124) * 1.7,
+        ]);
+        let mut x = 0x1234_5678u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let e = 1 + x % 251;
+            values.push(f32::from_bits(x & 0x807F_FFFF | e << 23));
+        }
+        for a in values {
+            let want = rounded(a);
+            let exact = 1.0 / f64::from(a);
+            let ulp = f64::from_bits(exact.abs().to_bits() >> 52 << 52) / f64::from(1 << 23);
+            for off in -6i32..=6 {
+                let r = want.wrapping_add_signed(off);
+                let err = (f64::from(f32::from_bits(r)) - exact).abs();
+                if r & 0x7F80_0000 != 0 && err <= 2.5 * ulp {
+                    assert_eq!(rcp_rounded_bits(a.to_bits(), r), want, "1/{a:e}, {off} off");
+                }
+            }
+        }
+        assert_eq!(
+            rcp_rounded_bits(984.0f32.to_bits(), 0x3A85_3409),
+            0x3A85_3408
+        );
+        assert_eq!(rcp_rounded_bits(2.0f32.to_bits(), 0x3EFF_FFFB), 0x3F00_0000);
+    }
+
+    #[test]
+    fn zero_denormals_infinities_and_nans_keep_the_quotient() {
+        for a in [
+            0.0f32,
+            -0.0,
+            1e-40,
+            f32::INFINITY,
+            f32::NAN,
+            2.0f32.powi(125),
+            f32::MAX,
+        ] {
+            let r = (1.0 / a).to_bits();
+            assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}");
+        }
+        let a = 1.5 * 2.0f32.powi(125);
+        let r = rounded(a) + 1;
+        assert_eq!(rcp_rounded_bits(a.to_bits(), r), r, "1/{a:e}, one off");
     }
 }

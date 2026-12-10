@@ -333,6 +333,12 @@ fn key() -> [f32; 2] {
 /// street, the fog held to an eighth everywhere) keeps its fog, while the
 /// prison's rooms (about 98% inside, agente-interior.md 14.3) are raised as
 /// before. Without the word: the whole screen's measure, as before.
+/// Whether chromatic probe-garbage scrubbing is enabled in `raise()`
+/// (`EPHEMERAL_AMBIENT_CHROMA_SCRUB=0` disables it).
+fn chroma_scrub() -> bool {
+    crate::toggled!("EPHEMERAL_AMBIENT_CHROMA_SCRUB")
+}
+
 fn key_flags() -> KeyWords {
     static SET: OnceLock<KeyWords> = OnceLock::new();
     *SET.get_or_init(|| key_words(&std::env::var("EPHEMERAL_AMBIENT_KEY").unwrap_or_default()))
@@ -483,6 +489,9 @@ cbuffer Set : register(b0) {
     // (EPHEMERAL_AMBIENT_OUTSIDE) The estimate's share and least light outside
     // rooms with the constant; whether the stencil plane is bound.
     float outside_level; float outside_least; float has_stencil;
+    // (EPHEMERAL_AMBIENT_CHROMA_SCRUB) Drops acid-green/electric-cyan probe garbage
+    // and clamps channel shares to the estimate's tint (0.6x..1.6x).
+    float chroma_scrub;
 };
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the title's view of plane 1): bit 3 "inside a
@@ -838,6 +847,19 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // 0.4x blue and sunsets keep blue low, so neither is touched.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    // Chromatic probe-garbage scrub (ported from LMScenova-Larp `larp-rx580.patch`, GPL-3.0-or-later):
+    // drops acid-green and electric-cyan spikes and clamps channel shares to 0.6x..1.6x of `found`.
+    if (chroma_scrub > 0.0) {
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+        float wl = dot(was, LUMA);
+        float fl = dot(found, LUMA);
+        if (wl > 1e-5 && fl > 1e-5) {
+            float3 ft = max(found, 0.0) / fl;
+            float3 wt = clamp(was / wl, 0.6 * ft, 1.6 * ft);
+            was = wt * (wl / max(dot(wt, LUMA), 1e-5)) * min(1.0, dot(wt, LUMA));
+        }
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -852,7 +874,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 5) * 16;
 /// The passes' root constants, in words (the `Set` buffer).
-const WORDS: usize = 25;
+const WORDS: usize = 26;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -1213,6 +1235,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[22] = outside_level.to_bits();
     words[23] = outside_least.to_bits();
     words[24] = if views.stencil.is_some() { 1.0f32 } else { 0.0 }.to_bits();
+    words[25] = if chroma_scrub() { 1.0f32 } else { 0.0 }.to_bits();
     let measure_rooms = ((key > 0.0 && key_room()) || outdoors) && views.stencil.is_some();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's

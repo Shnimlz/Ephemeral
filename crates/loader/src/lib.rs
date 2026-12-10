@@ -26,6 +26,8 @@ mod console_insn;
 #[cfg(windows)]
 mod crash;
 #[cfg(windows)]
+mod detour;
+#[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
 mod patch;

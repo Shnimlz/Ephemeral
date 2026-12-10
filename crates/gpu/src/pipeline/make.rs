@@ -48,6 +48,8 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// One of the title's culling programs ([`Pending::culls`]).
+    culls: OnceLock<bool>,
     /// First title frame in which a recording thread waited on this pipeline
     /// (`u64::MAX`: never waited yet). Caps waiting to one frame per pipeline
     /// so a slow or hung shader compiles asynchronously without stalling every
@@ -92,7 +94,30 @@ impl Pending {
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waited_frame: AtomicU64::new(u64::MAX),
+            culls: OnceLock::new(),
         }
+    }
+
+    /// One of the title's culling programs (`BatchCull`, `CullMeshlets`,
+    /// `DepthPyramid`, `HiZ`, `Hzb`, `ResetCount` in their containers):
+    /// a dropped one leaves stale counts and trees and objects vanish.
+    /// Always waited for in full (ported from `victory-rx580` `533901a`).
+    pub(crate) fn culls(&self) -> bool {
+        *self.culls.get_or_init(|| {
+            const NAMES: [&[u8]; 6] = [
+                b"BatchCull",
+                b"CullMeshlets",
+                b"DepthPyramid",
+                b"HiZ",
+                b"Hzb",
+                b"ResetCount",
+            ];
+            self.shaders.iter().any(|s| {
+                NAMES
+                    .iter()
+                    .any(|n| s.container.windows(n.len()).any(|w| w == *n))
+            })
+        })
     }
 
     pub(super) fn key(&self) -> &str {
@@ -233,6 +258,21 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// In the world (`frame >= WARMUP_FRAMES`), what a screen pass not made yet
+/// is waited for (`EPHEMERAL_LASTING_LIVE_WAIT_MS`, default 50 ms; `10000`:
+/// same as [`screen_budget`]). Avoids 4-10 s freezes on new screen pipelines
+/// once in the world (ported from `victory-rx580` `533901a`).
+fn lasting_live_wait() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("EPHEMERAL_LASTING_LIVE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(50);
+        Duration::from_millis(millis)
+    })
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -258,7 +298,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
-        if p.compute() && compute_waits() && compute_room(frame) {
+        if p.culls() || (p.compute() && compute_waits() && compute_room(frame)) {
             // Made here, or waited for while a worker makes it.
             let began = Instant::now();
             p.make();
@@ -392,7 +432,11 @@ fn shared_budget() -> bool {
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen {
-        screen_budget()
+        if frame < WARMUP_FRAMES || p.culls() {
+            screen_budget()
+        } else {
+            screen_budget().min(lasting_live_wait())
+        }
     } else {
         wait_budget(frame)
     };
@@ -1071,5 +1115,31 @@ mod tests {
             started.elapsed() < Duration::from_millis(50),
             "subsequent frames must not block for the pipeline wait budget"
         );
+    }
+
+    #[test]
+    fn culls_matches_known_culling_shaders() {
+        let with_name = |name: &[u8]| {
+            let shader = Arc::new(Shader {
+                stage: "compute",
+                hash: "test".to_owned(),
+                container: name.to_vec(),
+                ambient: None,
+                bakes: false,
+                #[cfg(feature = "diagnostics")]
+                peds: false,
+                bvh_input: false,
+                translated: OnceLock::new(),
+                mesh_fallback: OnceLock::new(),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            });
+            Pending::new(vec![shader], None)
+        };
+        assert!(with_name(b"CS_Tree_BatchCull").culls());
+        assert!(with_name(b"CS_CullMeshlets").culls());
+        assert!(with_name(b"CS_DepthPyramid_Pass").culls());
+        assert!(with_name(b"CS_ResetCount").culls());
+        assert!(!with_name(b"CS_VolumetricFog").culls());
     }
 }

@@ -94,6 +94,32 @@ pub fn translate_host(
 }
 
 /// Translates a mesh shader container into raw vertex/index UAV compute code
+/// (and an optional direct vertex shader when `EPHEMERAL_MESH_VS` applies)
+/// using the experimental translator.
+pub fn translate_mesh_as_compute_with_vs_host(
+    container: &[u8],
+) -> Result<
+    (
+        ephemeral_shader::emit::HostShader,
+        Option<ephemeral_shader::emit::HostShader>,
+        ephemeral_shader::emit::MeshAsCompute,
+    ),
+    String,
+> {
+    let (compute, vertex, layout) =
+        emit::translate_mesh_as_compute_with_vs(container).map_err(|e| e.to_string())?;
+    Ok((
+        to_stable_host_shader(compute),
+        vertex.map(to_stable_host_shader),
+        ephemeral_shader::emit::MeshAsCompute {
+            max_vertices: layout.max_vertices,
+            max_primitives: layout.max_primitives,
+            vertex_dwords: layout.vertex_dwords,
+        },
+    ))
+}
+
+/// Translates a mesh shader container into raw vertex/index UAV compute code
 /// using the experimental translator.
 pub fn translate_mesh_as_compute_host(
     container: &[u8],

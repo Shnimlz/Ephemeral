@@ -6,6 +6,9 @@
 //! nothing of the title itself). Every hook checks the build's hash and the
 //! exact bytes it replaces, and does nothing otherwise.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -113,6 +116,384 @@ fn parse_scale(text: &str) -> Option<f32> {
     (0.2..=1.0).contains(&v).then_some(v)
 }
 
+/// Environment variable that scales ambient pedestrian density (`0.0..=1.5`).
+pub(crate) const CROWD_SCALE_ENV: &str = "EPHEMERAL_CROWD_SCALE";
+/// Environment variable that scales road and parked vehicle density (`0.0..=1.5`).
+pub(crate) const TRAFFIC_SCALE_ENV: &str = "EPHEMERAL_TRAFFIC_SCALE";
+
+const MAX_DENSITY_SCALE: f32 = 1.5;
+
+/// Parses a density scale in `0.0..=1.5`.
+fn parse_density_scale(text: &str) -> Option<f32> {
+    let v: f32 = text.trim().parse().ok()?;
+    (v.is_finite() && (0.0..=MAX_DENSITY_SCALE).contains(&v)).then_some(v)
+}
+
+struct DetourSpec<'a> {
+    what: &'static str,
+    rva: usize,
+    entry: &'a [u8],
+    rip_relative: &'a [usize],
+}
+
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(
+    ped_desired_scale_hook,
+    ORIG_PED_DESIRED_SCALE,
+    HOOK_CROWD_CAP
+);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(
+    ped_scenario_density_hook,
+    ORIG_PED_SCENARIO_DENSITY,
+    HOOK_CROWD
+);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(
+    vehicle_parked_density_hook,
+    ORIG_VEHICLE_PARKED_DENSITY,
+    HOOK_TRAFFIC
+);
+
+/// Population density getter detours for Series X 1.0.2.1 (`b99f876b74d4a77f`).
+/// Ported from `larp` (`origin/zeref/feat-crowd-traffic-draw-sliders`,
+/// `crates/larp-game/src/hooks.rs` & `apps/larp/src/hooks.rs`, GPL-3.0-or-later).
+const PED_DESIRED_SCALE: DetourSpec<'static> = DetourSpec {
+    what: "population: ped desired scale",
+    rva: 0x4_0580,
+    entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+    rip_relative: &[],
+};
+const PED_DENSITY: DetourSpec<'static> = DetourSpec {
+    what: "population: ped density",
+    rva: 0x4ED_4F00,
+    entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+    rip_relative: &[4],
+};
+const PED_SCENARIO_DENSITY: DetourSpec<'static> = DetourSpec {
+    what: "population: ped scenario density",
+    rva: 0xE_9F40,
+    entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+    rip_relative: &[4],
+};
+const VEHICLE_DENSITY: DetourSpec<'static> = DetourSpec {
+    what: "population: vehicle density",
+    rva: 0x513_F300,
+    entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+    rip_relative: &[4],
+};
+const VEHICLE_PARKED_DENSITY: DetourSpec<'static> = DetourSpec {
+    what: "population: vehicle parked density",
+    rva: 0x4F5_66A0,
+    entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+    rip_relative: &[4],
+};
+
+/// Installs crowd and/or traffic density detours when [`CROWD_SCALE_ENV`] or
+/// [`TRAFFIC_SCALE_ENV`] is set. Returns how many detours were placed.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn population_levers(base: usize, hash: &blake3::Hash) -> usize {
+    let crowd = std::env::var(CROWD_SCALE_ENV).ok();
+    let traffic = std::env::var(TRAFFIC_SCALE_ENV).ok();
+    if crowd.is_none() && traffic.is_none() {
+        return 0;
+    }
+    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
+        tracing::debug!("population levers: not the 1.0.2.1 executable; nothing patched");
+        return 0;
+    }
+    let crowd_specs: [(&DetourSpec<'static>, usize, &AtomicUsize); 3] = [
+        (
+            &PED_DESIRED_SCALE,
+            ped_desired_scale_hook as *const () as usize,
+            &ORIG_PED_DESIRED_SCALE,
+        ),
+        (
+            &PED_DENSITY,
+            ped_density_hook as *const () as usize,
+            &ORIG_PED_DENSITY,
+        ),
+        (
+            &PED_SCENARIO_DENSITY,
+            ped_scenario_density_hook as *const () as usize,
+            &ORIG_PED_SCENARIO_DENSITY,
+        ),
+    ];
+    let traffic_specs: [(&DetourSpec<'static>, usize, &AtomicUsize); 2] = [
+        (
+            &VEHICLE_DENSITY,
+            vehicle_density_hook as *const () as usize,
+            &ORIG_VEHICLE_DENSITY,
+        ),
+        (
+            &VEHICLE_PARKED_DENSITY,
+            vehicle_parked_density_hook as *const () as usize,
+            &ORIG_VEHICLE_PARKED_DENSITY,
+        ),
+    ];
+    let place_group = |specs: &[(&DetourSpec<'static>, usize, &AtomicUsize)]| -> usize {
+        let mut placed = 0usize;
+        for &(spec, hook, orig) in specs {
+            // SAFETY: exact verified prologues in mapped image `base` before title execution.
+            match unsafe {
+                crate::detour::detour(base + spec.rva, spec.entry, spec.rip_relative, hook, orig)
+            } {
+                Ok(()) => {
+                    tracing::info!(what = spec.what, "detour placed");
+                    placed += 1;
+                }
+                Err(e) => tracing::warn!(what = spec.what, error = %e, "detour skipped"),
+            }
+        }
+        placed
+    };
+
+    let mut applied = 0usize;
+    if let Some(text) = crowd {
+        match parse_density_scale(&text) {
+            Some(scale) => {
+                let placed = place_group(&crowd_specs);
+                if placed == crowd_specs.len() {
+                    HOOK_CROWD_CAP.store(scale.min(1.0).to_bits(), Ordering::Release);
+                    HOOK_CROWD.store(scale.to_bits(), Ordering::Release);
+                    applied += placed;
+                } else {
+                    HOOK_CROWD_CAP.store(1.0_f32.to_bits(), Ordering::Release);
+                    HOOK_CROWD.store(1.0_f32.to_bits(), Ordering::Release);
+                    tracing::warn!("{CROWD_SCALE_ENV}: crowd detours incomplete; locked at 1.0");
+                }
+            }
+            None => tracing::warn!(text, "{CROWD_SCALE_ENV} wants a number in 0.0..=1.5"),
+        }
+    }
+    if let Some(text) = traffic {
+        match parse_density_scale(&text) {
+            Some(scale) => {
+                let placed = place_group(&traffic_specs);
+                if placed == traffic_specs.len() {
+                    HOOK_TRAFFIC.store(scale.to_bits(), Ordering::Release);
+                    applied += placed;
+                } else {
+                    HOOK_TRAFFIC.store(1.0_f32.to_bits(), Ordering::Release);
+                    tracing::warn!(
+                        "{TRAFFIC_SCALE_ENV}: traffic detours incomplete; locked at 1.0"
+                    );
+                }
+            }
+            None => tracing::warn!(text, "{TRAFFIC_SCALE_ENV} wants a number in 0.0..=1.5"),
+        }
+    }
+    applied
+}
+
+/// Environment variable that lowers the title's graphics quality fields to Low (`0`).
+pub(crate) const LOW_GRAPHICS_ENV: &str = "EPHEMERAL_LOW_GRAPHICS";
+/// Environment variable that scales object/grass detail distance (`0.2..=1.5`)
+/// and raises small-object culling below `1.0`.
+pub(crate) const DRAW_SCALE_ENV: &str = "EPHEMERAL_DRAW_SCALE";
+
+static LOW_GRAPHICS_ON: AtomicBool = AtomicBool::new(false);
+static DRAW_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static DRAW_SCALE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BASE_DRAW_FIELDS: OnceLock<(f32, f32, f32)> = OnceLock::new();
+static ORIG_SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+
+/// `frame_settings_mgr_apply(manager, settings, flag)` for Series X 1.0.2.1 (`b99f876b74d4a77f`).
+/// Ported from `larp` (`origin/zeref/feat-crowd-traffic-draw-sliders`,
+/// `crates/larp-game/src/{hooks,settings}.rs`, GPL-3.0-or-later).
+const SETTINGS_APPLY_SPEC: DetourSpec<'static> = DetourSpec {
+    what: "settings: frame_settings_mgr_apply",
+    rva: 0x1D7_0C40,
+    entry: &[
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    ],
+    rip_relative: &[],
+};
+
+const LOW_QUALITY_I32_OFFSETS: &[usize] = &[
+    0x4a0, // directional_shadow_quality
+    0x4a8, // global_illumination_quality
+    0x4b4, // lighting_quality
+    0x4b8, // local_shadow_quality
+    0x4bc, // mirror_quality
+    0x4c0, // particle_quality
+    0x4c4, // reflection_quality
+    0x4c8, // subsurface_scatter_quality
+    0x4d0, // tessellation
+    0x4d8, // volumetrics_quality
+    0x4dc, // water_quality
+    0x4f4, // alpha_transmission
+    0x4f8, // bvh_quality
+    0x508, // deepsurface_quality
+    0x514, // fur_display_quality
+    0x51c, // hair_gpu_memory_budget
+    0x520, // hair_simulation_quality
+];
+
+const OFFSET_SCREEN_SPACE_SHADOW: usize = 0x50c;
+const OFFSET_GRASS_LOD: usize = 0x518;
+const OFFSET_OBJECT_DETAIL_DISTANCE: usize = 0x524;
+const OFFSET_SMALL_CULL_THRESHOLD: usize = 0x55c;
+
+fn parse_draw_scale(text: &str) -> Option<f32> {
+    let v: f32 = text.trim().parse().ok()?;
+    (v.is_finite() && (0.2..=1.5).contains(&v)).then_some(v)
+}
+
+unsafe fn apply_settings_block(block: *mut u8) {
+    if block.is_null() {
+        return;
+    }
+    if LOW_GRAPHICS_ON.load(Ordering::Acquire) {
+        for &off in LOW_QUALITY_I32_OFFSETS {
+            // SAFETY: `block` is the title's 0x6F8-byte settings block.
+            unsafe { block.add(off).cast::<i32>().write_unaligned(0) };
+        }
+        // SAFETY: `directional_screen_space_shadow_quality` is `f32` at 0x50c.
+        unsafe {
+            block
+                .add(OFFSET_SCREEN_SPACE_SHADOW)
+                .cast::<f32>()
+                .write_unaligned(0.0);
+        }
+    }
+    if DRAW_SCALE_ACTIVE.load(Ordering::Acquire) {
+        let scale = f32::from_bits(DRAW_SCALE_BITS.load(Ordering::Acquire));
+        let &(base_grass, base_obj, base_cull) = BASE_DRAW_FIELDS.get_or_init(|| unsafe {
+            (
+                block.add(OFFSET_GRASS_LOD).cast::<f32>().read_unaligned(),
+                block
+                    .add(OFFSET_OBJECT_DETAIL_DISTANCE)
+                    .cast::<f32>()
+                    .read_unaligned(),
+                block
+                    .add(OFFSET_SMALL_CULL_THRESHOLD)
+                    .cast::<f32>()
+                    .read_unaligned(),
+            )
+        });
+        // SAFETY: fields lie inside the 0x6F8-byte settings block.
+        unsafe {
+            block
+                .add(OFFSET_GRASS_LOD)
+                .cast::<f32>()
+                .write_unaligned((base_grass * scale).max(0.05));
+            block
+                .add(OFFSET_OBJECT_DETAIL_DISTANCE)
+                .cast::<f32>()
+                .write_unaligned((base_obj * scale).max(0.05));
+            if scale < 1.0 {
+                let cull_mul = (1.0 / scale).clamp(1.0, 4.0);
+                let cull = if base_cull > 0.0 {
+                    base_cull * cull_mul
+                } else {
+                    cull_mul
+                };
+                block
+                    .add(OFFSET_SMALL_CULL_THRESHOLD)
+                    .cast::<f32>()
+                    .write_unaligned(cull);
+            }
+        }
+    }
+}
+
+extern "system" fn settings_applied_hook(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: `settings` is the 0x6F8-byte block `frame_settings_mgr_apply` is about to apply.
+    unsafe { apply_settings_block(settings as *mut u8) };
+    // SAFETY: calling the original displaced function with its exact arguments.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(ORIG_SETTINGS_APPLY.load(Ordering::Acquire)) };
+    original(manager, settings, flag)
+}
+
+/// Installs the settings-block detour when [`LOW_GRAPHICS_ENV`] or [`DRAW_SCALE_ENV`]
+/// is enabled. Returns `1` if placed, `0` otherwise.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn settings_levers(base: usize, hash: &blake3::Hash) -> usize {
+    let low = std::env::var_os(LOW_GRAPHICS_ENV).is_some_and(|v| v != "0");
+    let draw = std::env::var(DRAW_SCALE_ENV).ok();
+    if !low && draw.is_none() {
+        return 0;
+    }
+    if !hash.to_hex().starts_with(BUILD_1_0_2_1) {
+        tracing::debug!("settings levers: not the 1.0.2.1 executable; nothing patched");
+        return 0;
+    }
+    let draw_val = draw.as_deref().and_then(|t| {
+        let parsed = parse_draw_scale(t);
+        if parsed.is_none() {
+            tracing::warn!(text = t, "{DRAW_SCALE_ENV} wants a number in 0.2..=1.5");
+        }
+        parsed
+    });
+    if !low && draw_val.is_none() {
+        return 0;
+    }
+    LOW_GRAPHICS_ON.store(low, Ordering::Release);
+    if let Some(scale) = draw_val {
+        DRAW_SCALE_BITS.store(scale.to_bits(), Ordering::Release);
+        DRAW_SCALE_ACTIVE.store(true, Ordering::Release);
+    }
+    // SAFETY: exact verified prologue in mapped image `base` before title execution.
+    match unsafe {
+        crate::detour::detour(
+            base + SETTINGS_APPLY_SPEC.rva,
+            SETTINGS_APPLY_SPEC.entry,
+            SETTINGS_APPLY_SPEC.rip_relative,
+            settings_applied_hook as *const () as usize,
+            &ORIG_SETTINGS_APPLY,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!(
+                low_graphics = low,
+                draw_scale = ?draw_val,
+                "settings: frame_settings_mgr_apply detour placed"
+            );
+            1
+        }
+        Err(e) => {
+            LOW_GRAPHICS_ON.store(false, Ordering::Release);
+            DRAW_SCALE_ACTIVE.store(false, Ordering::Release);
+            tracing::warn!(error = %e, "settings: frame_settings_mgr_apply detour skipped");
+            0
+        }
+    }
+}
+
 /// Applies the resolution levers asked for in the environment
 /// ([`RENDER_SCALE_ENV`], [`OWN_UPSCALER_ENV`]). Returns how many applied.
 ///
@@ -195,6 +576,26 @@ mod tests {
         assert_eq!(parse_scale("0.1"), None);
         assert_eq!(parse_scale("1.5"), None);
         assert_eq!(parse_scale("half"), None);
+    }
+
+    #[test]
+    fn density_scales_outside_range_are_refused() {
+        assert_eq!(parse_density_scale("0.0"), Some(0.0));
+        assert_eq!(parse_density_scale("0.25"), Some(0.25));
+        assert_eq!(parse_density_scale("1.5"), Some(1.5));
+        assert_eq!(parse_density_scale("-0.1"), None);
+        assert_eq!(parse_density_scale("1.6"), None);
+        assert_eq!(parse_density_scale("NaN"), None);
+    }
+
+    #[test]
+    fn draw_scales_outside_range_are_refused() {
+        assert_eq!(parse_draw_scale("0.2"), Some(0.2));
+        assert_eq!(parse_draw_scale("0.35"), Some(0.35));
+        assert_eq!(parse_draw_scale("1.5"), Some(1.5));
+        assert_eq!(parse_draw_scale("0.1"), None);
+        assert_eq!(parse_draw_scale("1.6"), None);
+        assert_eq!(parse_draw_scale("NaN"), None);
     }
 
     #[test]

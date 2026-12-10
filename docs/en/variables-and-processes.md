@@ -71,7 +71,10 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_NATIVE_COMPUTE` | With `=1`, enables `0x218` native pipeline decoding (`ACCC/FSPX`). |
 | `EPHEMERAL_SHADER_OPT` | Controls DXIL optimization passes (`=0` disables them for debugging). |
 | `EPHEMERAL_SHADER_TRACE` | Comma-separated 16-char hex shader hashes to trace DXIL translation for specific shaders. |
-| `EPHEMERAL_SHADER_EXPERIMENTAL` | With `=1`, routes shader translation through `crates/shader-exp` (`ephemeral-shader-exp`) using an isolated cache key so stable `crates/shader/` caches stay untouched. |
+| `EPHEMERAL_SHADER_EXPERIMENTAL` | With `=1`, routes shader translation through `crates/shader-exp` (`ephemeral-shader-exp`, including `table_slot_words`, `pure_directory`, and `rcp_rounded`) using an isolated cache key so stable `crates/shader/` caches stay untouched. |
+| `EPHEMERAL_PURE_DIRECTORY` | Under `EPHEMERAL_SHADER_EXPERIMENTAL=1`, enables `pure_directory` in `crates/shader-exp`; `=0` disables it as a control. |
+| `EPHEMERAL_SHADER_REPLACE` | With `=1` (or a folder path), loads compiled HLSL replacements (`<hash>.<stage>.dxil`) from `<exe_dir>/shader-replace` (default OFF). |
+| `EPHEMERAL_SHADER_REPLACE_ANY_WAVE` | With `=1`, allows `wave64`-authored replacements on `wave32`-capable GPUs (also enabled automatically when `RADV_DEBUG=wave64` is set on Linux). |
 | `EPHEMERAL_TABLE_SLOT_WORDS` | Under `EPHEMERAL_SHADER_EXPERIMENTAL=1`, enables format words in `SLOT_STRIDES` for 16-bit typed views read through descriptor tables (`RootType::Table`); `=0` disables it as a control. |
 | `EPHEMERAL_TEST_UNITY_EXPOSURE` / `EPHEMERAL_TEST_ZERO_COMPOSITE_BLOOM` | With `=1`, force unity exposure or zero bloom in composite shader `6318f669e4f17d65` for diagnostics. |
 
@@ -85,6 +88,12 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `EPHEMERAL_HEAP_FIRST_LANE` | With `=1` (default ON for AMD `0x1002`), applies `waveReadLaneFirst.i32` to heap indices; `=0` disables it. |
 | `EPHEMERAL_BARYCENTRICS` | Controls the geometry-shader-emulated barycentrics path. |
 | `EPHEMERAL_RT_MISS` / `EPHEMERAL_ACTIVATE_RAYS` | Diagnostic switches for raytracing shaders/dispatches. |
+| `EPHEMERAL_AMBIENT_CHROMA_SCRUB` | With `=1` (default ON), scrubs acid-green/electric-cyan probe garbage and clamps channel shares in `ambient.rs` (`=0` disables it). |
+| `EPHEMERAL_MESH_VS` | With `=1` (default ON under `EPHEMERAL_SHADER_EXPERIMENTAL=1`), lowers emulated mesh shaders without LDS/barriers/cross-lane ops/stores directly as the draw's VS and skips vertex buffer writes in compute (`=0` disables it). |
+| `EPHEMERAL_LASTING_LIVE_WAIT_MS` | Cap in ms (default `50`) for waiting on new in-world screen passes after `WARMUP_FRAMES` (`Pending::culls()` always waits in full). |
+| `EPHEMERAL_OWN_UPSCALER` / `EPHEMERAL_RENDER_SCALE` | `EPHEMERAL_OWN_UPSCALER=1` forces the title's own temporal upscaler and `EPHEMERAL_RENDER_SCALE` pins the internal render scale (`0.2..=1.0`, 1.0.2.1 only). |
+| `EPHEMERAL_CROWD_SCALE` / `EPHEMERAL_TRAFFIC_SCALE` | Live scaling for ambient pedestrian and road/parked vehicle density (`0.0..=1.5`, 1.0.2.1 only; e.g. `0.2` or `0.0` to cut draws/CPU in dense scenes). |
+| `EPHEMERAL_LOW_GRAPHICS` / `EPHEMERAL_DRAW_SCALE` | `EPHEMERAL_LOW_GRAPHICS=1` forces quality settings to `Low` (`0`) (shadows, GI, reflections, volumetrics, particles, water, hair, SSS, tessellation); `EPHEMERAL_DRAW_SCALE` (`0.2..=1.5`) scales object/grass detail distance and raises small-object culling below `1.0` (1.0.2.1 only). |
 
 ### Memory, Textures & DirectStorage
 | Variable | Purpose |
@@ -116,3 +125,8 @@ When running `Ephemeral.exe play <game-exe>`, the runtime executes the title ins
 | `PLAY_TIMEOUT` | Timeout passed to `timeout` by `local/play.sh` (e.g. `4h`, `5m`). |
 | `PLAY_TRACE` | With `=1`, enables extended tracing in `local/play.sh` (DirectStorage and early 3D frames). |
 | `PLAY_CAPTURE_ON` | Passes `EPHEMERAL_CAPTURE_ON=1` from `local/play.sh`. |
+
+### Linux Users Note (AMD RDNA + Wine / VKD3D-Proton)
+
+- **HLSL replacements (`EPHEMERAL_SHADER_REPLACE=1`) on RDNA GPUs (`min=32, max=64`):** the `shaders/replace/*.compute.hlsl` compute replacements are authored for `wave64` execution. On Linux with Mesa RADV, install `directx-shader-compiler` (`dxc`), compile each `<hash>.compute.hlsl` with `dxc -T cs_6_6 -E main -O3 <input>.hlsl -Fo <session>/shader-replace/<hash>.compute.dxil`, and launch with `RADV_DEBUG=wave64 EPHEMERAL_SHADER_REPLACE=1` so RADV runs in `wave64` without `wave32` striping artifacts.
+- **Verified on RX 5500 (`Navi 14`, `20261208-114532-YtWetE`):** with `RADV_DEBUG=wave64` and `EPHEMERAL_SHADER_REPLACE=1`, 18/21 replacements validated and loaded (`usable=21 refused=0`) with clean output (`frame-4595.png`) and `3.0 FPS` (`199.9 ms` GPU at `5,198` draws/frame, with active dumps).

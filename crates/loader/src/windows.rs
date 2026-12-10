@@ -105,6 +105,26 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::OWN_UPSCALER_ENV
         );
     }
+    // SAFETY: just mapped, and no title code has run.
+    let pop = unsafe { crate::hooks::population_levers(loaded.base(), &prepared.original_hash) };
+    if pop > 0 {
+        tracing::warn!(
+            applied = pop,
+            "title population levers ({}, {})",
+            crate::hooks::CROWD_SCALE_ENV,
+            crate::hooks::TRAFFIC_SCALE_ENV
+        );
+    }
+    // SAFETY: just mapped, and no title code has run.
+    let settings = unsafe { crate::hooks::settings_levers(loaded.base(), &prepared.original_hash) };
+    if settings > 0 {
+        tracing::warn!(
+            applied = settings,
+            "title settings levers ({}, {})",
+            crate::hooks::LOW_GRAPHICS_ENV,
+            crate::hooks::DRAW_SCALE_ENV
+        );
+    }
     if !loaded.info.is_dll() {
         let size = loaded.info.size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.

@@ -284,33 +284,51 @@ impl Shader {
         use ephemeral_shader::emit::{self, SLOT_MESH_INDICES, SLOT_MESH_VERTICES};
         let native = self.translated()?;
         let exp = crate::shader_cache::experimental();
-        let (compute, layout) = if exp {
-            ephemeral_shader_exp::compat::translate_mesh_as_compute_host(&self.container)
+        let (compute, direct_vs, layout) = if exp {
+            ephemeral_shader_exp::compat::translate_mesh_as_compute_with_vs_host(&self.container)
         } else {
-            emit::translate_mesh_as_compute(&self.container).map_err(|e| e.to_string())
+            emit::translate_mesh_as_compute(&self.container)
+                .map(|(c, l)| (c, None, l))
+                .map_err(|e| e.to_string())
         }
         .inspect_err(
             |error| tracing::warn!(%error, shader = %self.hash, "mesh compute translation failed"),
         )
         .ok()?;
-        let vertex = if exp {
-            ephemeral_shader_exp::emit::with_shader_trace(&self.container, || {
-                ephemeral_shader_exp::emit::mesh_vertex_shader(
-                    &native.host.dxil,
-                    layout.vertex_dwords,
-                )
-            })
-            .map_err(|e| e.to_string())
+        let vertex_host = if let Some(vs_host) = direct_vs {
+            vs_host
         } else {
-            emit::with_shader_trace(&self.container, || {
-                emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
-            })
-            .map_err(|e| e.to_string())
-        }
-        .inspect_err(
-            |error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"),
-        )
-        .ok()?;
+            let vertex = if exp {
+                ephemeral_shader_exp::emit::with_shader_trace(&self.container, || {
+                    ephemeral_shader_exp::emit::mesh_vertex_shader(
+                        &native.host.dxil,
+                        layout.vertex_dwords,
+                    )
+                })
+                .map_err(|e| e.to_string())
+            } else {
+                emit::with_shader_trace(&self.container, || {
+                    emit::mesh_vertex_shader(&native.host.dxil, layout.vertex_dwords)
+                })
+                .map_err(|e| e.to_string())
+            }
+            .inspect_err(
+                |error| tracing::warn!(%error, shader = %self.hash, "mesh vertex generation failed"),
+            )
+            .ok()?;
+            emit::HostShader {
+                stage: ephemeral_shader::HwStage::Vs,
+                dxil: vertex,
+                user_data: Vec::new(),
+                static_samplers: Vec::new(),
+                samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: vec![SLOT_MESH_INDICES, SLOT_MESH_VERTICES],
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+            }
+        };
         let compute = self.mesh_stage(
             "compute",
             Translated {
@@ -325,22 +343,11 @@ impl Shader {
         let vertex = self.mesh_stage(
             "vertex",
             Translated {
-                host: emit::HostShader {
-                    stage: ephemeral_shader::HwStage::Vs,
-                    dxil: vertex,
-                    user_data: Vec::new(),
-                    static_samplers: Vec::new(),
-                    samplers: Vec::new(),
-                    root_cbvs: Vec::new(),
-                    root_srvs: Vec::new(),
-                    root_uavs: vec![SLOT_MESH_INDICES, SLOT_MESH_VERTICES],
-                    root_indexed_views: Vec::new(),
-                    half_views: Vec::new(),
-                },
+                host: vertex_host,
                 threads: None,
-                used: Vec::new(),
-                stores: false,
-                stores_by_address: false,
+                used: native.used.clone(),
+                stores: native.stores,
+                stores_by_address: native.stores_by_address,
                 picks: Default::default(),
             },
         );

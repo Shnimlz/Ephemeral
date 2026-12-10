@@ -773,14 +773,25 @@ impl HostPipeline {
                 },
             )
         };
-        if compute.is_some() {
+        if let Some(cs_shader) = compute {
+            let cs_code = if crate::shader_replace::on()
+                && let Some(rep) = cs_shader.translated().and_then(|t| {
+                    crate::shader_replace::lookup(&cs_shader.hash, "compute", &t.host)
+                }) {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: rep.as_ptr().cast(),
+                    BytecodeLength: rep.len(),
+                }
+            } else {
+                code(0)
+            };
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
+                CS: cs_code,
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[&code_bytes(&cs_code)], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.

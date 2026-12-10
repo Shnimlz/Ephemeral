@@ -4311,16 +4311,20 @@ impl State {
         }
     }
 
+    fn mesh_vertex_stride(layout: ephemeral_shader::emit::MeshAsCompute) -> u64 {
+        if layout.vertex_dwords == 0 {
+            4
+        } else {
+            u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4
+        }
+    }
+
     fn mesh_scratch(
         list: &HostList,
         layout: ephemeral_shader::emit::MeshAsCompute,
         groups: u32,
     ) -> Option<ID3D12Resource> {
-        let vertices = (u64::from(groups)
-            * u64::from(layout.max_vertices)
-            * u64::from(layout.vertex_dwords)
-            * 4)
-        .next_multiple_of(256);
+        let vertices = (u64::from(groups) * Self::mesh_vertex_stride(layout)).next_multiple_of(256);
         let indices = u64::from(groups) * u64::from(layout.max_primitives) * 12;
         let size = vertices.checked_add(indices)?;
         if size == 0 || size > 64 << 20 {
@@ -4337,7 +4341,7 @@ impl State {
         if groups == 0 || groups > 65_535 {
             return false;
         }
-        let vertex_stride = u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4;
+        let vertex_stride = Self::mesh_vertex_stride(*layout);
         let index_stride = u64::from(layout.max_primitives) * 12;
         let shared = shared_mesh_geometry_ring();
         let capacity = if shared.is_some() {
@@ -4409,7 +4413,7 @@ impl State {
             return true;
         }
         // The fallback shares one scratch buffer between vertex and index output.
-        let vertex_stride = u64::from(layout.max_vertices) * u64::from(layout.vertex_dwords) * 4;
+        let vertex_stride = Self::mesh_vertex_stride(*layout);
         let index_stride = u64::from(layout.max_primitives) * 12;
         static SCRATCH_POLICY: std::sync::OnceLock<(bool, u64)> = std::sync::OnceLock::new();
         let (rx580_slot, scale) = *SCRATCH_POLICY.get_or_init(|| {

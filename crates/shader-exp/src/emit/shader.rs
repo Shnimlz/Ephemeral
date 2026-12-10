@@ -227,6 +227,10 @@ pub(crate) struct Shader {
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
     pub mesh_cs: bool,
+    pub vs_mesh: bool,
+    /// Threads meet (LDS, barrier, wave or quad op) or memory is written:
+    /// no mesh as vertex shader (ported from `victory-rx580` `84b3f22`).
+    pub meets: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -292,6 +296,8 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             mesh_cs: false,
+            vs_mesh: false,
+            meets: false,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -319,6 +325,7 @@ impl Shader {
         let arr = self.m.array(self.lds_dwords, self.t.i32);
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
+        self.meets = true;
         g
     }
 
@@ -332,6 +339,10 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        self.meets |= ["wave", "quad", "barrier", "atomic", "bufferUpdateCounter"]
+            .iter()
+            .any(|p| name.starts_with(p))
+            || name.contains("Store");
         let mut params = vec![self.t.i32];
         params.extend(args.iter().map(|&a| self.m.type_of(a)));
         let fty = self.m.func_ty(ret, params);
@@ -592,6 +603,19 @@ impl Shader {
             self.inputs.clear();
             self.outputs.clear();
             self.prims.clear();
+        }
+        if self.vs_mesh {
+            self.mesh = None;
+            self.prims.clear();
+            self.threads = None;
+            for e in &mut self.outputs {
+                e.interp = match (e.kind, e.comp) {
+                    (3, _) => 4,
+                    (0 | 6 | 7, 9) => 2,
+                    (0, _) => 1,
+                    _ => 0,
+                };
+            }
         }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a

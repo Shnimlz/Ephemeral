@@ -133,6 +133,9 @@ fn build() -> [u8; 32] {
             mix_switch(&mut bytes, "EPHEMERAL_TABLE_SLOT_WORDS", |n| {
                 std::env::var_os(n)
             });
+            mix_switch(&mut bytes, "EPHEMERAL_PURE_DIRECTORY", |n| {
+                std::env::var_os(n)
+            });
         }
         let shader_opt = if exp {
             ephemeral_shader_exp::emit::shader_opt()

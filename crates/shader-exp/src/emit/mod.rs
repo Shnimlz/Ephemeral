@@ -292,6 +292,15 @@ pub fn occludes_shadow_rays(container: &[u8]) -> bool {
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
+/// Experimental (`crates/shader-exp`): marks page-directory loads as pure so
+/// the bitcode optimizer reuses repeated lookups (`EPHEMERAL_PURE_DIRECTORY=0`
+/// disables it as a control). Ported from `victory-rx580` `4209798`
+/// (`GPL-3.0-or-later`).
+pub fn pure_directory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_PURE_DIRECTORY").is_none_or(|v| v != "0"))
+}
+
 pub fn shader_opt() -> u32 {
     #[cfg(test)]
     if let Some(passes) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
@@ -576,6 +585,33 @@ pub struct MeshAsCompute {
 thread_local! {
     static MESH_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_LAYOUT: std::cell::Cell<Option<MeshAsCompute>> = const { std::cell::Cell::new(None) };
+    /// Mesh as vertex shader ([`mesh_vs_on`]): lowering the mesh program as the vertex shader.
+    pub(super) static MESH_VS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Mesh as vertex shader: lowering its compute pass, which writes indices and group ids only.
+    pub(super) static MESH_IDX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `EPHEMERAL_MESH_VS=0` turns off mesh as vertex shader (ported from
+/// `victory-rx580` `84b3f22`): an emulated mesh program whose threads never
+/// meet (no LDS, barrier, cross-lane op or store) runs as the vertex shader of
+/// its draw, and its compute pass writes only indices and each slot's group id.
+pub fn mesh_vs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EPHEMERAL_MESH_VS").is_none_or(|v| v != "0"))
+}
+
+fn with_flag<T>(
+    flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let _restore = Restore(flag, flag.replace(true));
+    f()
 }
 
 struct MeshComputeScope;
@@ -599,6 +635,23 @@ pub fn translate_mesh_as_compute(
         what: "not a mesh shader",
     })?;
     Ok((shader, layout))
+}
+
+/// Translates a mesh shader as compute, and when [`mesh_vs_on`] applies and
+/// the program's threads never meet, also lowers it as the vertex shader of
+/// the draw so the compute pass skips writing vertices.
+pub fn translate_mesh_as_compute_with_vs(
+    container: &[u8],
+) -> Result<(HostShader, Option<HostShader>, MeshAsCompute), ShaderError> {
+    if mesh_vs_on()
+        && let Ok(vs) = with_flag(&MESH_VS, || translate(container))
+        && vs.stage == HwStage::Vs
+        && let Ok((cs, layout)) = with_flag(&MESH_IDX, || translate_mesh_as_compute(container))
+    {
+        return Ok((cs, Some(vs), layout));
+    }
+    let (cs, layout) = translate_mesh_as_compute(container)?;
+    Ok((cs, None, layout))
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1362,6 +1415,8 @@ fn emit_program(
     let shader = HostShader {
         stage: if l.mesh_cs.is_some() {
             HwStage::Cs
+        } else if l.vs_mesh {
+            HwStage::Vs
         } else {
             native.stage
         },
@@ -2509,6 +2564,22 @@ mod tests {
                 .part(FourCC::DXIL)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn mesh_vs_lowers_triangle_and_skips_vertex_buffer() {
+        let vs = with_flag(&MESH_VS, || triangle_mesh(TRIANGLE)).unwrap();
+        assert_eq!(vs.stage, HwStage::Vs);
+        assert!(vs.root_uavs.contains(&SLOT_MESH_VERTICES));
+        assert!(vs.root_uavs.contains(&SLOT_MESH_INDICES));
+        let _restore = MeshComputeScope;
+        MESH_COMPUTE.set(true);
+        let cs = with_flag(&MESH_IDX, || triangle_mesh(TRIANGLE)).unwrap();
+        let layout = MESH_LAYOUT.take().unwrap();
+        assert_eq!(cs.stage, HwStage::Cs);
+        assert_eq!(layout.vertex_dwords, 0);
+        assert!(cs.root_uavs.contains(&SLOT_MESH_VERTICES));
+        assert!(cs.root_uavs.contains(&SLOT_MESH_INDICES));
     }
 
     #[test]
